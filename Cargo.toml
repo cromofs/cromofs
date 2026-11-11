@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-fuse", "crates/vffs-cli"]
+members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-fuse", "crates/vffs-capi", "crates/vffs-cli"]
 # vffs-fuse needs libfuse (macFUSE) to build on macOS; build it explicitly.
-default-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-cli"]
+default-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-capi", "crates/vffs-cli"]
 
 [workspace.package]
 version = "0.1.0"

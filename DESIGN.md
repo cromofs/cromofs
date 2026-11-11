@@ -398,7 +398,7 @@ crates/
   vffs-view     clips (fMP4 laid out once, bytes synthesized on demand), by-time tree, audio placement
   vffs-fuse     read-only FUSE mount of the tree (Linux: pure Rust; macOS: macFUSE); not a default member
   vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export, view; mount (feature `fuse`); verify (fsck) later
-  vffs-capi     C API via cbindgen
+  vffs-capi     C API (cbindgen header include/vffs.h; lib vffs_capi, static and shared): recorder, clips by time
   vffs-health   CMD56 (Linux)
 ```
 
@@ -447,7 +447,7 @@ Optional fault modes:
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (fMP4) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
 | M3 ✅ | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works (`scripts/e2e-media.sh` on macOS/macFUSE: mounted files identical to `vffs view`, bit-exact frames and audio, frame-accurate seek; tree also checked on the test card through `vffs view`). Not yet: interactive VLC, a Linux mount, the card through the mount |
-| M4 ◐ | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader). Running: the soak. Not yet: `vffs-health` (needs a native SD host for CMD56), `vffs-capi` |
+| M4 ◐ | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader), `vffs-capi` (Rust tests; C and C++ smoke builds on macOS and Linux). Running: the soak. Not yet: `vffs-health` (needs a native SD host for CMD56) |
 | Later | More codecs in `vffs-media`, `ingest` and the fMP4 writer: Opus audio (`Opus` sample entry + `dOps`, 48 kHz timebase, pre-skip from OpusHead) and VP8/VP9/AV1/AV2 video (`vp08`/`vp09` + `vpcC`, `av01` + `av1C`; AV2 fourcc and config box once its MP4 binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and plays from the export |
 
 ## 12. Open questions

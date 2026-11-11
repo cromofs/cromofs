@@ -43,6 +43,8 @@ vffs view vol.img /main/2026-11-10/12/12-00-00.mp4 -o clip.mp4
 vffs mount vol.img /mnt/vffs                           # same tree via FUSE (--features fuse); umount to stop
 ```
 
+C API: `cargo build --release -p vffs-capi` builds `libvffs_capi.a` / `.so` with the header `crates/vffs-capi/include/vffs.h` (recording: open, set_stream, append, commit, close; playback: ranges, clip by time, size, read any byte range). Example: `crates/vffs-capi/examples/smoke.c` (link with `-lpthread -ldl -lm` on Linux).
+
 Options: `--seg-size` (match the card's allocation unit, default 4M), `--log NAME:WEIGHT` (repeatable; default `sub:41 main:59`), `--discard`.
 
 ## License
