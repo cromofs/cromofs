@@ -25,6 +25,10 @@ pub struct Faults {
     pub eio_writes: Vec<Range<u64>>,
     /// After this many bytes have been written, writes fail as read-only.
     pub write_protect_after: Option<u64>,
+    /// Power cut after this many writes, mid-operation: later writes and
+    /// flushes still succeed (the host doesn't know yet) but nothing more
+    /// becomes durable or pending. Follow with [`SimDev::crash`].
+    pub power_cut_after_writes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +50,8 @@ pub struct SimStats {
     pub bytes_written: u64,
     pub writes: u64,
     pub flushes: u64,
+    /// Flushes that took effect (before any power cut).
+    pub durable_flushes: u64,
 }
 
 struct Pending {
@@ -108,6 +114,12 @@ impl SimDev {
     /// Current contents (as reads see them).
     pub fn image(&self) -> Vec<u8> {
         self.st.lock().unwrap().cur.clone()
+    }
+
+    /// A `power_cut_after_writes` fault has triggered.
+    pub fn is_cut(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.faults.power_cut_after_writes.is_some_and(|n| st.stats.writes >= n)
     }
 
     pub fn pending_writes(&self) -> usize {
@@ -204,8 +216,11 @@ impl BlockDev for SimDev {
         if st.faults.eio_writes.iter().any(|r| overlaps(r, off, buf.len() as u64)) {
             return Err(io::Error::other("simulated write EIO"));
         }
+        let cut = st.faults.power_cut_after_writes.is_some_and(|n| st.stats.writes >= n);
         st.cur[off as usize..off as usize + buf.len()].copy_from_slice(buf);
-        st.pending.push(Pending { off, data: buf.to_vec() });
+        if !cut {
+            st.pending.push(Pending { off, data: buf.to_vec() });
+        }
         st.stats.bytes_written += buf.len() as u64;
         st.stats.writes += 1;
         Ok(())
@@ -213,11 +228,15 @@ impl BlockDev for SimDev {
 
     fn flush(&self) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
+        st.stats.flushes += 1;
+        if st.faults.power_cut_after_writes.is_some_and(|n| st.stats.writes >= n) {
+            return Ok(()); // device is off: nothing more becomes durable
+        }
+        st.stats.durable_flushes += 1;
         let pending = std::mem::take(&mut st.pending);
         for p in pending {
             st.durable[p.off as usize..p.off as usize + p.data.len()].copy_from_slice(&p.data);
         }
-        st.stats.flushes += 1;
         Ok(())
     }
 }

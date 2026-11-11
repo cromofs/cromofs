@@ -32,6 +32,7 @@ Implementation: Rust workspace (`crates/`), C API via cbindgen. Target: Linux on
 + Metrics / alerts when blocks are failing
 + Full-disk encryption
 + Redundancy (e.g. forward error correction / block codes / fountain/raptor codes) against bad blocks
++ More codecs (after the first implementation): Opus audio; VP8/VP9/AV1/AV2 video (see DESIGN.md §11, Later)
 + Support for multiple resolution tiers, each with separate "partition" (perhaps better as two instannces of filesysteem)?
 
 ## Test Hardware

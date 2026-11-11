@@ -1,4 +1,7 @@
-//! `vffs` command-line tool: mkfs, info, dump.
+//! `vffs` command-line tool: mkfs, info, dump, synth, ingest, export, ls.
+
+mod media;
+mod timefmt;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,6 +66,68 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         gop: u64,
     },
+    /// Record H.264/H.265 Annex B video (and optional AAC ADTS audio).
+    ///
+    /// Make inputs with ffmpeg, e.g.
+    /// `ffmpeg -i in.mp4 -c:v copy -bsf:v h264_mp4toannexb -an v.h264 -vn -c:a copy a.aac`.
+    /// B-frames are not supported (pts = dts); use an encoder with `-bf 0`.
+    Ingest {
+        target: PathBuf,
+        /// Annex B elementary stream (.h264/.264 or .h265/.265/.hevc).
+        #[arg(long)]
+        video: PathBuf,
+        #[arg(long, value_parser = parse_codec)]
+        codec: Option<vffs_media::h26x::Codec>,
+        #[arg(long, default_value_t = 30.0)]
+        fps: f64,
+        /// Log for the video (default: 1, "main").
+        #[arg(long, default_value_t = 1)]
+        log: u16,
+        #[arg(long, default_value_t = 0)]
+        stream: u8,
+        /// AAC in ADTS framing.
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        /// Log for audio (DESIGN §4: log 0, with the longest retention).
+        #[arg(long, default_value_t = 0)]
+        audio_log: u16,
+        #[arg(long, default_value_t = 1)]
+        audio_stream: u8,
+        /// Wall-clock time of the first frame (RFC 3339 or Unix seconds).
+        /// Default: so that the recording ends now.
+        #[arg(long)]
+        start: Option<String>,
+        /// Commit interval (plus a commit after each keyframe).
+        #[arg(long, default_value_t = 1000)]
+        commit_ms: u64,
+    },
+    /// Export a time range as a fragmented MP4 (read-only).
+    Export {
+        target: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        log: u16,
+        #[arg(long, default_value_t = 0)]
+        stream: u8,
+        /// Start time: RFC 3339, Unix seconds, or relative to an epoch:
+        /// `start`, `start+10`, `end-30`. Rounded down to a random-access point.
+        #[arg(long, allow_hyphen_values = true)]
+        at: String,
+        /// Seconds to export.
+        #[arg(long, default_value_t = 30.0)]
+        duration: f64,
+        /// Clock epoch (default: the latest one covering the time).
+        #[arg(long)]
+        epoch: Option<u32>,
+        /// Audio source as LOG:STREAM (default: auto-detect AAC).
+        #[arg(long, value_parser = parse_log_stream, conflicts_with = "no_audio")]
+        audio: Option<(u16, u8)>,
+        #[arg(long)]
+        no_audio: bool,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// List logs: streams, clock epochs and their time ranges (builds the index).
+    Ls { target: PathBuf },
     /// Inspect segments of a log (read-only).
     Dump {
         target: PathBuf,
@@ -85,6 +150,36 @@ fn main() -> Result<()> {
         Cmd::Info { target } => cmd_info(&target),
         Cmd::Synth { target, log, seconds, bitrate, fps, gop } => cmd_synth(&target, log, seconds, bitrate, fps, gop),
         Cmd::Dump { target, log, seg, limit } => cmd_dump(&target, log, seg, limit),
+        Cmd::Ingest { target, video, codec, fps, log, stream, audio, audio_log, audio_stream, start, commit_ms } => {
+            let start_ns =
+                start.map(|s| timefmt::parse_abs(&s).with_context(|| format!("bad --start '{s}'"))).transpose()?;
+            media::ingest(media::IngestArgs {
+                target: &target,
+                video: &video,
+                codec,
+                fps,
+                log,
+                stream,
+                audio: audio.as_deref(),
+                audio_log,
+                audio_stream,
+                start_ns,
+                commit_ms,
+            })
+        }
+        Cmd::Export { target, log, stream, at, duration, epoch, audio, no_audio, out } => {
+            media::export(media::ExportArgs {
+                target: &target,
+                log,
+                stream,
+                at: &at,
+                duration_ns: (duration * 1e9) as i64,
+                epoch,
+                audio: if no_audio { Some(None) } else { audio.map(Some) },
+                out: &out,
+            })
+        }
+        Cmd::Ls { target } => media::ls(&target),
     }
 }
 
@@ -361,7 +456,20 @@ fn random_uuid() -> [u8; 16] {
     u
 }
 
-fn now_ns() -> u64 {
+fn parse_codec(s: &str) -> Result<vffs_media::h26x::Codec, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "h264" | "avc" => Ok(vffs_media::h26x::Codec::H264),
+        "h265" | "hevc" => Ok(vffs_media::h26x::Codec::H265),
+        _ => Err("expected h264 or h265".into()),
+    }
+}
+
+fn parse_log_stream(s: &str) -> Result<(u16, u8), String> {
+    let (l, st) = s.split_once(':').ok_or("expected LOG:STREAM")?;
+    Ok((l.parse().map_err(|_| "bad log")?, st.parse().map_err(|_| "bad stream")?))
+}
+
+pub(crate) fn now_ns() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 

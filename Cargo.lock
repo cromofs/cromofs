@@ -483,6 +483,7 @@ dependencies = [
  "clap",
  "vffs",
  "vffs-format",
+ "vffs-media",
 ]
 
 [[package]]
@@ -493,6 +494,14 @@ dependencies = [
  "proptest",
  "thiserror",
  "zerocopy",
+]
+
+[[package]]
+name = "vffs-media"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "thiserror",
 ]
 
 [[package]]

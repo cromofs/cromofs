@@ -11,6 +11,8 @@
 //!
 //! Seeds: `VFFS_SEEDS` (default 100) and `VFFS_SEED_BASE` (default 0).
 
+mod common;
+
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use vffs::format::{FType, StreamInfo, StreamKind};
@@ -110,6 +112,8 @@ fn verify(dev: &SimDev, models: &mut [Model], clean: bool, ctx: &str) {
     let vol = Volume::open(dev).unwrap();
     for (log, m) in models.iter_mut().enumerate() {
         let c = read_log(&vol, log as u16).unwrap();
+        // The index and time lookups agree with a brute-force scan.
+        common::check_reader(&vol, log as u16, &[0, 1, 2], &[], common::LIGHT, ctx);
         // I2 + I3: each frame matches a history entry, in increasing order.
         let mut idxs = Vec::with_capacity(c.frames.len());
         let mut cursor = 0usize;
@@ -210,8 +214,30 @@ fn run(seed: u64, steps: usize) {
     let mut info_ver = 0u8;
     rec.as_mut().unwrap().set_stream(0, 0, info(info_ver)).unwrap();
 
+    // Crash: drop the recorder without committing, persist a random subset of
+    // pending writes, verify, reopen.
+    macro_rules! crash_and_verify {
+        ($ctx:expr) => {{
+            drop(rec.take());
+            let opts = CrashOpts { p_keep: rng.random_range(0.0..1.0), p_tear: rng.random_range(0.0..0.5) };
+            dev = dev.crash(&mut rng, opts);
+            verify(&dev, &mut models, false, $ctx);
+            rec = Some(open(&dev));
+            for (log, m) in models.iter_mut().enumerate() {
+                track(m, rec.as_ref().unwrap(), log, nsegs);
+            }
+        }};
+    }
+    // A power cut armed to hit mid-operation, after some number of writes.
+    let mut armed = false;
     for step in 0..steps {
         let ctx = format!("seed {seed} step {step}");
+        if armed && dev.is_cut() {
+            // The cut hit during the previous operation; crash now.
+            armed = false;
+            crash_and_verify!(&ctx);
+            continue;
+        }
         let r: f64 = rng.random();
         if r < 0.70 {
             let log = rng.random_range(0..NLOGS);
@@ -245,7 +271,11 @@ fn run(seed: u64, steps: usize) {
                 span: (rr.seg_idx, rr.seg_seq, rr.nsegs),
             });
         } else if r < 0.85 {
+            let before = dev.stats().durable_flushes;
             rec.as_mut().unwrap().commit().unwrap();
+            if dev.stats().durable_flushes == before {
+                continue; // cut before the commit's flush: nothing committed
+            }
             for (log, m) in models.iter_mut().enumerate() {
                 m.committed = m.history.len();
                 m.touched.clear();
@@ -257,28 +287,19 @@ fn run(seed: u64, steps: usize) {
             rec.as_mut().unwrap().set_stream(0, 0, info(info_ver)).unwrap();
             track(&mut models[0], rec.as_ref().unwrap(), 0, nsegs);
         } else if r < 0.94 {
-            // Crash: drop the recorder without committing, persist a random subset.
-            drop(rec.take());
-            let opts = CrashOpts { p_keep: rng.random_range(0.0..1.0), p_tear: rng.random_range(0.0..0.5) };
-            dev = dev.crash(&mut rng, opts);
-            if std::env::var("VFFS_TRACE").is_ok() {
-                let v = Volume::open(&dev).unwrap();
-                let segs: Vec<_> = (0..nsegs)
-                    .map(|i| match v.probe(0, i).unwrap() {
-                        vffs::SegProbe::Cur(h) => h.seg_seq as i64,
-                        _ => -1,
-                    })
-                    .collect();
-                eprintln!(
-                    "{ctx}: crash; log0 segs {segs:?}; head {:?}",
-                    vffs::find_head(&v, 0).unwrap().map(|h| h.idx)
-                );
+            if armed {
+                continue;
             }
-            verify(&dev, &mut models, false, &ctx);
-            rec = Some(open(&dev));
-            for (log, m) in models.iter_mut().enumerate() {
-                track(m, rec.as_ref().unwrap(), log, nsegs);
+            if rng.random_bool(0.5) {
+                // Cut power inside a later operation, after a few more writes.
+                let n = dev.stats().writes + rng.random_range(0..12);
+                dev.set_faults(vffs::sim::Faults { power_cut_after_writes: Some(n), ..Default::default() });
+                armed = true;
+                continue;
             }
+            crash_and_verify!(&ctx);
+        } else if armed {
+            continue; // no clean shutdown while a cut is pending
         } else {
             // Clean shutdown: commit, reopen, nothing lost.
             rec.as_mut().unwrap().commit().unwrap();
@@ -381,9 +402,13 @@ fn write_protect_makes_recorder_read_only() {
     let mut r = open(&dev);
     dev.set_faults(vffs::sim::Faults { write_protect_after: Some(dev.stats().bytes_written), ..Default::default() });
     let d = payload(1, 100);
-    r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: 0, dts: 0, wall_ns: 1, data: &d }).unwrap();
-    assert!(matches!(r.commit(), Err(vffs::Error::WriteProtected)));
+    // The first device write (the segment header barrier, at the first
+    // append) or the commit reports it.
+    let res = r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: 0, dts: 0, wall_ns: 1, data: &d });
+    let res = res.and_then(|_| r.commit());
+    assert!(matches!(res, Err(vffs::Error::WriteProtected)), "{res:?}");
     assert!(r.is_read_only());
+    assert!(matches!(r.commit(), Err(vffs::Error::WriteProtected)));
     assert!(matches!(
         r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: 1, dts: 1, wall_ns: 2, data: &d }),
         Err(vffs::Error::WriteProtected)

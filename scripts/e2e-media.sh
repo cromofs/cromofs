@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# End-to-end media round trip (M2 acceptance): make H.264 + AAC and H.265
+# clips with ffmpeg (variable GOPs, no B-frames), ingest them into a VFFS
+# image, export time ranges as fragmented MP4, and check that every decoded
+# video frame and every audio packet is bit-identical to the source.
+#
+# Usage: scripts/e2e-media.sh [workdir]     (needs ffmpeg with libx264/libx265)
+set -euo pipefail
+# SIP strips DYLD_* when exec'ing bash; pass a broken-Homebrew workaround as
+# E2E_DYLD_LIBRARY_PATH (e.g. an older x265 lib dir).
+if [ -n "${E2E_DYLD_LIBRARY_PATH:-}" ]; then export DYLD_LIBRARY_PATH="$E2E_DYLD_LIBRARY_PATH"; fi
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=${1:-$(mktemp -d)}
+mkdir -p "$work"
+cd "$work"
+cargo build -q --release --manifest-path "$root/Cargo.toml" -p vffs-cli
+V="$root/target/release/vffs"
+ff() { ffmpeg -hide_banner -loglevel error -y "$@"; }
+md5s() { ffmpeg -hide_banner -v error "$@" -f framemd5 - | grep -v '^#' | awk -F, '{print $6}'; }
+
+# Sources: keyframes at 0 4 8 16 20 32 36 s (GOPs of 4, 8 and 12 s).
+ff -f lavfi -i testsrc2=size=640x360:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 40 \
+  -c:v libx264 -bf 0 -g 600 -keyint_min 600 -sc_threshold 0 -force_key_frames 0,4,8,16,20,32,36 \
+  -pix_fmt yuv420p -c:a aac -b:a 96k src264.mp4
+ff -i src264.mp4 -c:v copy -bsf:v h264_mp4toannexb -an v.h264 -vn -c:a copy a.aac
+ff -f lavfi -i testsrc2=size=1280x720:rate=30 -t 30 -c:v libx265 \
+  -x265-params bframes=0:keyint=240:min-keyint=60:scenecut=0:log-level=error \
+  -force_key_frames 'expr:gte(t,n_forced*4)' -pix_fmt yuv420p v.h265
+
+"$V" mkfs t.img --size 256M --seg-size 1M --force >/dev/null
+"$V" ingest t.img --video v.h264 --audio a.aac --start 2026-11-10T12:00:00Z
+"$V" ingest t.img --video v.h265 --start 2026-11-10T12:01:00Z
+"$V" ls t.img
+
+# check NAME EXPORTED SOURCE_MD5S EXPECTED_FIRST_INDEX
+check() {
+  local n idx
+  n=$(wc -l <"$2" | tr -d ' ')
+  idx=$(grep -n -m1 "$(head -1 "$2")" "$3" | cut -d: -f1)
+  [ "$((idx - 1))" = "$4" ] || { echo "FAIL $1: starts at source index $((idx - 1)), expected $4"; exit 1; }
+  sed -n "${idx},$((idx + n - 1))p" "$3" | cmp -s - "$2" || { echo "FAIL $1: content differs"; exit 1; }
+  echo "ok   $1: $n units from source index $4, bit-identical"
+}
+
+# H.264 at 12:00:10 → starts at the keyframe at 8 s (frame 240); audio packet 375 = 8.000 s.
+"$V" export t.img --at 2026-11-10T12:00:10Z --duration 8 -o x264.mp4
+ffmpeg -hide_banner -v error -i x264.mp4 -f null -
+md5s -i v.h264 >src.md5
+md5s -i x264.mp4 -map 0:v >x.md5
+check "h264 video" x.md5 src.md5 240
+md5s -i src264.mp4 -map 0:a -c copy >srca.md5
+md5s -i x264.mp4 -map 0:a -c copy >xa.md5
+check "aac audio" xa.md5 srca.md5 375
+
+# H.265, relative to the end: end-10 → keyframe at 16 s (frame 480).
+"$V" export t.img --at end-10 --duration 30 -o x265.mp4
+ffmpeg -hide_banner -v error -i x265.mp4 -f null -
+md5s -i v.h265 >src5.md5
+md5s -i x265.mp4 >x5.md5
+check "h265 video" x5.md5 src5.md5 480
+
+# Clock steps back: the same wall time now exists in two epochs.
+"$V" ingest t.img --video v.h264 --audio a.aac --start 2026-11-10T12:00:05Z >/dev/null
+"$V" export t.img --at 2026-11-10T12:00:10Z --duration 4 -o e1.mp4 | grep -q 'epoch 1'
+"$V" export t.img --at 2026-11-10T12:00:10Z --duration 4 --epoch 0 -o e0.mp4 | grep -q 'epoch 0'
+ffmpeg -hide_banner -v error -i e1.mp4 -f null - && ffmpeg -hide_banner -v error -i e0.mp4 -f null -
+echo "ok   epochs: latest by default, --epoch selects the earlier one"
+echo "all ok ($work)"

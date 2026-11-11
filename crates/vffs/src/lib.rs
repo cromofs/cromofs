@@ -2,6 +2,7 @@
 //! managed flash. See `DESIGN.md` at the repository root.
 
 pub mod dev;
+pub mod index;
 pub mod reader;
 pub mod recover;
 #[cfg(any(test, feature = "sim"))]
@@ -10,7 +11,8 @@ pub mod volume;
 pub mod writer;
 
 pub use dev::{BlockDev, FileDev};
-pub use reader::{LogContents, LogFrame, live_segments, read_log};
+pub use index::{Dir, EpochSpan, LogIndex, LogReader, Rap, RapIter, SegEntry};
+pub use reader::{FrameIter, LogContents, LogFrame, Pos, live_segments, read_log};
 pub use recover::{Head, find_head};
 pub use vffs_format as format;
 pub use volume::{

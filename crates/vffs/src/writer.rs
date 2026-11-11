@@ -60,6 +60,8 @@ pub struct WriterStats {
     pub commits: u64,
     pub segments_closed: u64,
     pub abandoned_segments: u64,
+    /// Flushes issued after writing a new segment header (§6 header barrier).
+    pub barrier_flushes: u64,
     /// Buffered bytes lost when a segment was abandoned.
     pub dropped_bytes: u64,
 }
@@ -168,6 +170,9 @@ pub(crate) struct LogWriter {
     ptrs: Vec<StreamPtrs>,
     clock: Clock,
     consecutive_abandons: u32,
+    /// Summaries of closed segments, held until the segment's data area has
+    /// been flushed: (segment index, device offset, block). See `close_seg`.
+    held_summaries: Vec<(u32, u64, Box<vffs_format::Block>)>,
     pub(crate) stats: WriterStats,
 }
 
@@ -206,6 +211,7 @@ impl LogWriter {
             ptrs: Vec::new(),
             clock: Clock::new(),
             consecutive_abandons: 0,
+            held_summaries: Vec::new(),
             stats: WriterStats::default(),
         };
         let Some(head) = find_head(vol, log_id)? else { return Ok(w) };
@@ -381,8 +387,11 @@ impl LogWriter {
     }
 
     /// Open the next segment: header + INFO for every known stream.
-    fn open_seg(&mut self) -> Result<()> {
+    fn open_seg<D: BlockDev>(&mut self, dev: &D) -> Result<()> {
         debug_assert!(self.seg.is_none());
+        // Ring wrapped within one commit interval: the held summary is moot.
+        let idx = self.next_idx;
+        self.held_summaries.retain(|(i, _, _)| *i != idx);
         let hdr = SegHeader {
             log_id: self.log_id,
             flags: 0,
@@ -405,6 +414,17 @@ impl LogWriter {
             prev_crc: hdr_crc_of(&block[..]),
             raps: Vec::new(),
         });
+        // Header barrier (§6): write the header block alone and flush before
+        // any data goes into the segment. Otherwise a crash could keep new
+        // data chunks but lose the new header, leaving the old header and
+        // summary describing records that were partly overwritten. Costs one
+        // flush per segment, no extra bytes.
+        self.write_out(dev, true)?;
+        if self.seg.is_none() {
+            return Ok(()); // abandoned; the caller opens the next segment
+        }
+        dev.flush()?;
+        self.stats.barrier_flushes += 1;
         for id in 0..self.streams.len() {
             if let Some(si) = self.streams[id].clone() {
                 self.emit_info(id as u8, &si)?;
@@ -465,11 +485,16 @@ impl LogWriter {
             epoch_last: epoch,
             raps: std::mem::take(&mut seg.raps),
         };
-        seg.buf.extend_from_slice(&summary.encode()?[..]);
+        let block = summary.encode()?;
         let (idx, seq) = (seg.idx, seg.seq);
         self.write_out(dev, true)?;
         if self.seg.is_some() {
-            // Not abandoned during write-out.
+            // Not abandoned during write-out. The summary is written only after
+            // the next flush: a valid summary then implies the whole data area
+            // is durable, so readers may trust it instead of scanning. Written
+            // together, a crash could persist the summary but lose a data chunk.
+            let off = self.seg_dev_off(idx) + summary_off(self.seg_size) as u64;
+            self.held_summaries.push((idx, off, block));
             self.seg = None;
             self.next_idx = (idx + 1) % self.nsegs;
             self.next_seq = seq + 1;
@@ -482,12 +507,19 @@ impl LogWriter {
     /// one aligned payload unit.
     fn ensure_room<D: BlockDev>(&mut self, dev: &D) -> Result<()> {
         loop {
-            match &self.seg {
-                None => self.open_seg()?,
-                Some(s) if self.data_end - s.off < (REC_HDR_SIZE as u64 + REC_ALIGN) as u32 => self.close_seg(dev)?,
-                Some(_) => return Ok(()),
+            if self.seg.is_none() {
+                self.open_seg(dev)?;
+            } else if self.seg_full() {
+                self.close_seg(dev)?;
+            } else {
+                return Ok(());
             }
         }
+    }
+
+    /// The open segment has no room for another record.
+    fn seg_full(&self) -> bool {
+        self.seg.as_ref().is_some_and(|s| self.data_end - s.off < (REC_HDR_SIZE as u64 + REC_ALIGN) as u32)
     }
 
     fn append<D: BlockDev>(&mut self, dev: &D, f: &Frame) -> Result<RecordRef> {
@@ -498,6 +530,12 @@ impl LogWriter {
             return Err(Error::InvalidArgument("stream_id".into()));
         }
         let total = u32::try_from(f.data.len()).map_err(|_| Error::InvalidArgument("frame too large".into()))?;
+        // Close a full segment before ticking the clock: its summary must
+        // record its own last time and epoch, not this frame's. Then tick, so a
+        // segment opened for this frame starts with its time (`t_first`).
+        if self.seg_full() {
+            self.close_seg(dev)?;
+        }
         let (t_key, discont) = self.clock.tick(f.wall_ns);
         let mut rest = f.data;
         let mut first = true;
@@ -590,6 +628,20 @@ impl LogWriter {
     }
 
     /// Pad to the next pad-unit boundary (§6) and write everything out.
+    /// After a flush: write the held summaries, whose data is now durable.
+    /// They become durable with the next flush; until then readers scan.
+    /// A failed write just leaves the segment without a summary.
+    fn write_summaries<D: BlockDev>(&mut self, dev: &D) -> Result<()> {
+        for (_, off, block) in std::mem::take(&mut self.held_summaries) {
+            match dev.write_at(&block[..], off) {
+                Ok(()) => self.stats.device_bytes += block.len() as u64,
+                Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => return Err(Error::WriteProtected),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     fn commit_prepare<D: BlockDev>(&mut self, dev: &D) -> Result<()> {
         let pad = self.pad;
         let data_end = self.data_end;
@@ -709,9 +761,21 @@ impl<D: BlockDev> Recorder<D> {
         if r.is_ok() {
             for l in logs.iter_mut() {
                 l.stats.commits += 1;
+                r = l.write_summaries(vol.dev());
+                if r.is_err() {
+                    break;
+                }
             }
         }
         self.check(r)
+    }
+
+    /// Clean shutdown: commit, then flush once more so the summaries of
+    /// segments closed in the last interval are durable too.
+    pub fn close(mut self) -> Result<Volume<D>> {
+        self.commit()?;
+        self.vol.dev().flush()?;
+        Ok(self.vol)
     }
 
     pub fn stats(&self, log: u16) -> WriterStats {

@@ -36,9 +36,9 @@ These are what the tests (§11) must check.
 - **I2** Recovery never yields a record that was not written in that form (checked by CRCs, the `prev_crc` chain, `seg_seq` and `vol_uuid`).
 - **I3** Per log, the recovered records appear in write order: a subsequence of what was written. Uncommitted records may survive a crash partially and with gaps, never out of order.
 
-`crates/vffs/tests/crash.rs` checks I1–I3, I5 and I6 over randomized workloads with crashes. It also has a deterministic test for stale records resurrected after a resume (§7.2).
+`crates/vffs/tests/crash.rs` checks I1–I3, I5 and I6 over randomized workloads with crashes, both between operations and mid-operation (a power cut after N device writes). After every crash it also checks the segment index and time lookups (§8–§9) against a brute-force scan. It also has a deterministic test for stale records resurrected after a resume (§7.2).
 - **I4** No byte of committed data is rewritten until its segment is reclaimed.
-- **I5** Every device write is `P`-aligned, within the log's single open segment, and at or after the previous write offset.
+- **I5** Every device write is `P`-aligned and goes either to the log's open segment, at or after the previous write offset, or to the summary block of a segment the log closed earlier (§6, deferred summaries).
 - **I6** Mount and all read paths perform no writes.
 - **I7** Host WAF (device bytes written / payload bytes) ≤ `1 + (P/2)/(R·T) + ε`, where ε covers headers.
 
@@ -84,7 +84,7 @@ All integers are little-endian. Structs are fixed-layout (`#[repr(C)]` with `zer
   ^ 0                                               data ends ^      ^ S − 4 KiB
 ```
 
-The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer fills the data area completely (§3.4), then writes the summary.
+The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer writes the header block alone and flushes (§6, header barrier), fills the data area completely (§3.4), and writes the summary after the next flush (§6, deferred summary).
 
 ### 3.1 Segment header
 
@@ -135,9 +135,13 @@ The record header is 64 bytes:
   - `SEEK_P`: references only the GOP keyframe or a long-term reference
   - `OTHER`: any other frame (audio frames use `OTHER`)
 - **STREAM_INFO** (`INFO`): `stream_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes. The encoded size is ≤ 2 KiB per stream.
+- **Payload conventions** (`vffs-media`; VFFS itself never looks inside payloads):
+  - video `avc1` / `hvc1`: one access unit per record, as NAL units with 4-byte big-endian length prefixes (the MP4 sample format). Parameter sets live out of band in the extradata (`avcC` / `hvcC`); when they change, the producer writes a new STREAM_INFO. AUDs are dropped. pts and dts in a 90 kHz timebase.
+  - audio `mp4a` (AAC): one raw AAC frame per record (no ADTS header); extradata is the AudioSpecificConfig; timebase = sample rate.
+  - Opus (`Opus`, extradata = OpusHead) and VP8/VP9/AV1/AV2 video are reserved for a later milestone (see §11, Later); the tools don't ingest them yet.
 - **PAD**: a header with `len` covering the gap to the next `P` boundary. If the gap is under 64 bytes, the pad extends to the following boundary. Any trailing gap under 64 bytes at the end of the data area is zero-filled.
 
-### 3.3 Segment summary (at offset `S − 4 KiB`, written last)
+### 3.3 Segment summary (at offset `S − 4 KiB`, written after the next flush)
 
 | Off | Field | Type |
 |---|---|---|
@@ -208,6 +212,9 @@ producers ──append(stream, ftype, pts, dts, wall_ns, bytes)──▶ LogWrit
 
 - The card has a volatile write cache (A2), so data is durable only after `flush()`. On Linux, `flush()` = `fdatasync()` on the block device, which becomes REQ_PREFLUSH and then an SD cache flush. To verify on target kernels: whether the kernel enables the SD cache at all. If it doesn't, writes are durable on completion and flush is a no-op, which is also correct.
 - **Never rewrite the partial tail block.** Pad forward with PAD. The space after a commit's PAD is where the next commit starts.
+- **Header barrier.** On opening a segment, the writer writes the 4 KiB header block on its own and flushes before any record goes into the segment. Without it, a crash could keep some of the new lap's data chunks but lose the new header. The old header and summary would then survive and describe records that were partly overwritten, and readers would trust them (found by the crash tests, as phantom RAPs at the ring tail). Pending writes persist in any order and tear at sector granularity, so the header can't share a write with data. Cost: one flush per segment, about every 0.5–4 s at typical rates, and no extra bytes.
+- **Deferred summary.** A closed segment's summary is written only after the next flush (the next commit). A valid summary then implies the whole data area was durable before it, so readers can trust a summary without scanning. Written together, a crash could keep the summary but lose a data chunk. The summary is durable one commit later; if a crash comes first, the segment simply has none and readers scan it. If the ring wraps onto the segment before the summary is written, it is dropped. Briefly, this leaves two AUs open per log (the closed one's last block and the new one), which SD cards handle. `Recorder::close` flushes once more so the last summaries are durable on a clean shutdown.
+- **Clock and segment boundaries.** `append` closes a full segment *before* ticking the clock for the new frame, so the summary's `t_last` and `epoch_last` describe the segment's own records. It opens the next segment *after* the tick, so `t_first` is the new frame's time.
 - Host WAF from padding is `1 + (P/2)/(R·T)`. At 1 s and 4 KiB: 8 Mb/s → 1.002, 1 Mb/s → 1.016.
 - **Metrics**: flush latency (p50/p99/max), commit bytes, pad bytes, achieved host WAF.
 
@@ -267,6 +274,16 @@ Readers treat non-`CUR` or out-of-sequence segments as holes. Because `seg_seq` 
 
 After mount, a background task reads every segment's header and summary (about 2 × 4 KiB per segment) and builds the **segment index** (§8). Writing can start immediately. Time queries wait for the index or fall back to on-disk binary search when only one epoch exists. The index costs ~48 B per segment: 3 MB for 250 GB at 4 MiB, and 12 MB for 1 TB.
 
+Measured on the test card through the macOS reader, a full build probes 59,611 headers in about 20 s (about 3,000 reads/s). Possible speedups: coalesce the adjacent summary(i) + header(i+1) into one 8 KiB read, and use parallel reads (A2 command queue) on Linux.
+
+A segment is **scanned** instead of described by its header and summary when:
+- it has no valid summary (the head, a torn segment, or a summary not yet written; §6);
+- its summary spans an epoch change (`epoch ≠ epoch_last`): summary RAPs carry no epoch;
+- its RAP table is truncated (RAP lookups only);
+- it starts an epoch span, or it is a log's first segment (`t_first = i64::MIN`).
+
+The last rule exists because `t_first` is only a **lower bound** on the first record's time. After a crash that lost a segment's first records, the writer resumes inside that segment. A lower bound is harmless for the binary search, since the RAP walk-back corrects it, but span start times must be exact.
+
 ## 8. Time
 
 Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be set badly. Plain clamping is unsafe, because a single jump to 2099 would pin all later footage there.
@@ -277,30 +294,35 @@ Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be s
   - a forward jump > 60 s sets `CLOCK_DISCONT`.
 
   Inside an epoch, `t_key` never decreases. Equivalently, `t_key` decreases exactly when the epoch increments, so records don't store the epoch: recovery and indexing count the decreases. The first segment of a never-written log has `t_first = i64::MIN`.
-- **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, t_first, t_last, has_summary)` ordered by `seg_seq`. Epochs are contiguous `seg_seq` ranges, and each is binary-searchable by time.
+- **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, epoch_last, t_first, t_last, has_summary)` ordered by `seg_seq` (`vffs::LogIndex`). Epochs form contiguous runs, the **epoch spans**: `(epoch, first entry, last entry, t_start, t_end)`. A segment where the clock stepped back belongs to two spans. Each span is binary-searchable by `t_first`.
 - **Lookup** returns **all** matches (one per epoch covering t), ordered by `seg_seq`. Presentation decides how to show them; the FUSE view puts later epochs at the plain path and earlier ones with a suffix such as `-e3`.
 
 ## 9. Read path
 
-### API sketch
+### API (`vffs::LogReader`, M2)
 
 ```rust
-let vol = Volume::open(dev, OpenMode::ReadOnly)?;          // or ReadWrite for the recorder
-let log = vol.log(0)?;
-for hit in log.find_time(t)? {                              // one per clock epoch
-    let mut it = log.decode_from(hit, stream)?;             // starts at KEY, then SEEK_P, then forward
-    while let Some(rec) = it.next()? { /* rec.pts, rec.ftype, rec.payload */ }
+let vol = Volume::open(dev)?;
+let rd = LogReader::open(&vol, log_id)?;                    // builds the index (§7.4)
+for rap in rd.find_time(stream, t) {                        // one per clock epoch covering t, in log order
+    let frames = rd.decode_from(&rap).unwrap();             // KEY, then SEEK_P, then the stream forward
+    for f in frames { /* f.pts, f.dts, f.ftype, f.t_key, f.epoch, f.data */ }
 }
-let rap = log.rap_at_or_before(stream, t)?;                 // trick play
-let units = log.decodable(rap)?;                            // [KEY bytes, SEEK_P bytes?]
-let mut back = log.raps_backward(stream, t)?;               // fast rewind
+let rap = rd.rap_at_or_before(stream, &span, t);            // trick play, within one epoch span
+let units = rd.decodable(&rap);                             // [KEY] or [KEY, SEEK_P]
+let back = rd.raps_backward(stream, rap.pos);               // fast rewind (log order, crosses epochs)
+let fwd = rd.raps_forward(stream, rap.pos);
+let audio = rd.frames_at_time(&span, t);                    // non-RAP streams: skip t_key < t
+let info = rd.stream_info(rap.pos, stream);                 // config in effect at a position
 ```
+
+Positions (`Pos`) are `(seg_seq, offset)`, which is stable and ordered. Everything returning frames re-validates `seg_seq`, so reclaimed segments read as holes, never as wrong data. If a reclaimed RAP leaves no RAP at or before `t` (ring tail), `find_time` returns the first one after `t` in the same epoch.
 
 ### Seek to time t
 
-1. Look up the segment in the index.
-2. Use the summary (or a scan) to find the last RAP for the stream with `pts ≤ t`.
-3. If none qualifies, follow `last_rap`/`last_kf` back.
+1. Find the epoch spans covering `t`; in each, binary-search the last segment with `t_first ≤ t`.
+2. Use the summary (or a scan) to find the last RAP for the stream in that epoch with `t_key ≤ t`; walk back through earlier segments of the span until one qualifies. Each step is one 4 KiB summary read, and RAPs are dense (≥ 1 per GOP, `SEEK_P` about every 1 s), so the walk is short. Header `last_rap`/`last_kf` pointers could make it O(1); they are not needed yet.
+3. For a `SEEK_P`, the decoder also needs the stream's nearest preceding `KEY` (`key_for`).
 4. Decode `KEY`, then `SEEK_P`, then forward.
 
 Cost: a few reads, and at most about 1 s of decoding regardless of GOP length.
@@ -342,7 +364,8 @@ crates/
   vffs-format   on-disk structs (zerocopy), CRC32C, encode/decode; no I/O
   vffs          BlockDev trait, Volume, LogWriter, CommitCoordinator, mount/recovery, index, readers;
                 `vffs::sim` (feature `sim`): SimDev, in-memory device with a crash/fault model
-  vffs-cli      mkfs, info, dump (headers/records), verify (fsck, read-only), ingest, export (MP4)
+  vffs-media    H.264/H.265 Annex B + AAC ADTS parsing, avcC/hvcC, fragmented MP4 writer; no I/O
+  vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export (fMP4); verify (fsck) later
   vffs-fuse     read-only FUSE view with fMP4 synthesis (Linux; macFUSE optional)
   vffs-capi     C API via cbindgen
   vffs-health   CMD56 (Linux)
@@ -374,7 +397,8 @@ The central test tool. Writes since the last `flush()` are held as pending. At a
 Optional fault modes:
 - flip bits in previously flushed data (media corruption);
 - return `EIO` on chosen ranges;
-- write-protect after N bytes.
+- write-protect after N bytes;
+- **power cut after N writes**: from that write on, nothing more becomes pending or durable, while the host carries on unaware. It is followed by a crash. This injects crashes *inside* an operation, for example between a segment's data and its summary, or between a header and its barrier flush. Crashes between API calls can't reach those windows.
 
 ### Test strategy
 
@@ -390,14 +414,21 @@ Optional fault modes:
 |---|---|---|
 | M0 ✅ | Workspace, `vffs-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
-| M2 | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC/Opus) and `export` (MP4) | Ingest an ffmpeg-made file, then export and play at a chosen time |
+| M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (fMP4) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
 | M3 | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works |
 | M4 | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics |
+| Later | More codecs in `vffs-media`, `ingest` and the fMP4 writer: Opus audio (`Opus` sample entry + `dOps`, 48 kHz timebase, pre-skip from OpusHead) and VP8/VP9/AV1/AV2 video (`vp08`/`vp09` + `vpcC`, `av01` + `av1C`; AV2 fourcc and config box once its MP4 binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and plays from the export |
 
 ## 12. Open questions
 
 - **AU size of the test card**: `mkfs` default 4 MiB until measured, by reading `preferred_erase_size` on Linux or by timing.
 - **SD cache on target kernels**: does the kernel enable it, and do flushes reach the card? Verify with a trace or the power-cut rig.
+- **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`; export takes each video sample's duration from the next frame's dts, so a dropped frame becomes one longer sample. Gaps to close later:
+  - `ingest` invents timestamps from `--fps` (Annex B has none). Take real ones instead: from the recorder daemon (M4), or from a container or an ffprobe timestamp list.
+  - export lays audio out back to back from its first frame, so dropped audio frames, or audio and video clocks drifting apart, desync a long export. Fix: set each fragment's audio `tfdt` from the audio pts (or from `t_key` mapped onto the export timeline), and start a new fragment when a stream has a gap.
+  - test: a synthetic stream with jitter, drift (±200 ppm), dropped frames and VFR, checking seek results and A/V offset across the export.
+- **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). A recorder daemon gets real pts/dts from the encoder, and the format supports reordering (`dts_delta`).
+- **Index build time** on large cards (§7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.
 - **License**: Apache-2.0/MIT dual licensing is the Rust norm; GPL-2.0 would ease a future kernel port. **This is your decision.**

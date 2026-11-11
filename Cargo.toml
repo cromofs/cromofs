@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-cli"]
+members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 vffs-format = { path = "crates/vffs-format" }
 vffs = { path = "crates/vffs" }
+vffs-media = { path = "crates/vffs-media" }
 zerocopy = { version = "0.8", features = ["derive"] }
 crc32c = "0.6"
 thiserror = "2"
@@ -20,3 +21,7 @@ proptest = "1"
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+
+# The crash-injection suite runs ~10x faster optimized; debug assertions stay on.
+[profile.test]
+opt-level = 2
