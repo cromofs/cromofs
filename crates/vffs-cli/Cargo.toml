@@ -24,3 +24,4 @@ vffs-view.workspace = true
 vffs-fuse = { workspace = true, optional = true }
 clap.workspace = true
 anyhow.workspace = true
+libc.workspace = true

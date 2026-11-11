@@ -1,6 +1,7 @@
 //! `vffs` command-line tool: mkfs, info, dump, synth, ingest, export, ls.
 
 mod media;
+mod record;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,6 +145,36 @@ enum Cmd {
         #[command(flatten)]
         view: ViewOpts,
     },
+    /// Record a live MPEG-TS feed (stdin or --input): the minimal recorder daemon.
+    ///
+    /// E.g. `ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | vffs record /dev/sdX`.
+    /// Video streams map to --video LOG:STREAM in input order (default: the
+    /// first to log 1, the second to log 0); AAC to --audio (default 0:1).
+    /// Stops at end of input or on SIGINT/SIGTERM, committing what it has.
+    Record {
+        target: PathBuf,
+        /// TS file or FIFO (default: stdin).
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long = "video", value_parser = parse_log_stream)]
+        video: Vec<(u16, u8)>,
+        #[arg(long, value_parser = parse_log_stream, conflicts_with = "no_audio")]
+        audio: Option<(u16, u8)>,
+        #[arg(long)]
+        no_audio: bool,
+        /// Commit interval (plus a commit after each keyframe).
+        #[arg(long, default_value_t = 1000)]
+        commit_ms: u64,
+        /// Print a stats line every N seconds (0: only at the end).
+        #[arg(long, default_value_t = 60)]
+        stats_secs: u64,
+        /// Append one JSON object per stats line to this file.
+        #[arg(long)]
+        stats_file: Option<PathBuf>,
+        /// Stop after N seconds (0: run until end of input or a signal).
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
     /// Browse the by-time tree that `mount` serves, without FUSE: list a
     /// directory, or write a file with -o.
     /// Paths look like /main/2026-11-10/12/12-00-00.mp4.
@@ -225,6 +256,19 @@ fn main() -> Result<()> {
             println!("serving {} at {} (unmount to stop)", target.display(), mountpoint.display());
             vffs_fuse::mount(vffs_view::View::new(vol, view.config()), &mountpoint, opts)
                 .with_context(|| format!("mounting at {}", mountpoint.display()))
+        }
+        Cmd::Record { target, input, video, audio, no_audio, commit_ms, stats_secs, stats_file, duration } => {
+            let video = if video.is_empty() { vec![(1, 0), (0, 0)] } else { video };
+            record::record(record::RecordArgs {
+                target: &target,
+                input: input.as_deref(),
+                video,
+                audio: if no_audio { None } else { Some(audio.unwrap_or((0, 1))) },
+                commit_ms,
+                stats_secs,
+                stats_file,
+                duration_s: duration,
+            })
         }
         Cmd::View { target, path, long, out, view } => {
             media::view(media::ViewArgs { target: &target, path: &path, long, out: out.as_deref(), cfg: view.config() })

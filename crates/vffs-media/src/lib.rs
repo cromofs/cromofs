@@ -9,6 +9,7 @@
 pub mod adts;
 pub mod h26x;
 pub mod mp4;
+pub mod ts;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
