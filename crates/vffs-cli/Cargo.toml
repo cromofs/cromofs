@@ -1,0 +1,17 @@
+[package]
+name = "vffs-cli"
+description = "VFFS command-line tools: mkfs, info, dump."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vffs"
+path = "src/main.rs"
+
+[dependencies]
+vffs.workspace = true
+vffs-format.workspace = true
+clap.workspace = true
+anyhow.workspace = true

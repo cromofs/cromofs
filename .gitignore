@@ -1,0 +1,4 @@
+/target
+# Vendor datasheets are marked confidential/proprietary; keep local only.
+/datasheets/
+*.img

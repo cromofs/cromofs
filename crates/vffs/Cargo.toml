@@ -1,0 +1,24 @@
+[package]
+name = "vffs"
+description = "VFFS: log-structured filesystem for continuous video recording on managed flash."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Simulated block device with crash / torn-write / fault injection (for tests).
+sim = ["dep:rand"]
+
+[dependencies]
+vffs-format.workspace = true
+thiserror.workspace = true
+rand = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+proptest.workspace = true
+vffs = { workspace = true, features = ["sim"] }

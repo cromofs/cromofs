@@ -1,0 +1,791 @@
+//! VFFS on-disk format (see `DESIGN.md` §2–§3).
+//!
+//! Pure data: fixed-layout little-endian structures, CRC32C sealing, and
+//! encode/decode into domain types. No I/O. Decoders must never panic on
+//! arbitrary input.
+
+#![forbid(unsafe_code)]
+
+use zerocopy::little_endian::{I64, U16, U32, U64};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Size of headers, summaries and superblocks; also the minimum I/O unit we use.
+pub const BLOCK_SIZE: usize = 4096;
+pub const SECTOR_SIZE: u32 = 512;
+pub const VERSION: u16 = 1;
+pub const MAX_LOGS: usize = 8;
+pub const MAX_STREAMS: usize = 16;
+pub const LOG_NAME_LEN: usize = 48;
+pub const REC_HDR_SIZE: usize = 64;
+pub const REC_ALIGN: u64 = 8;
+pub const MIN_SEG_SIZE: u32 = 64 * 1024;
+pub const MAX_SEG_SIZE: u32 = 256 * 1024 * 1024;
+/// Offset of the data area within a segment.
+pub const DATA_OFF: u32 = BLOCK_SIZE as u32;
+
+pub const MAGIC_SB: u32 = u32::from_le_bytes(*b"VFSB");
+pub const MAGIC_SEG: u32 = u32::from_le_bytes(*b"VFSG");
+pub const MAGIC_REC: u32 = u32::from_le_bytes(*b"VFRC");
+pub const MAGIC_SUM: u32 = u32::from_le_bytes(*b"VFSM");
+
+/// Stream id used by PAD records.
+pub const PAD_STREAM: u8 = 0xFF;
+
+pub type Block = [u8; BLOCK_SIZE];
+
+/// Offset of the summary block within a segment.
+pub const fn summary_off(seg_size: u32) -> u32 {
+    seg_size - BLOCK_SIZE as u32
+}
+
+/// Round `x` up to a multiple of `a` (a power of two).
+pub const fn align_up(x: u64, a: u64) -> u64 {
+    (x + a - 1) & !(a - 1)
+}
+
+/// On-disk footprint of a record with `len` payload bytes.
+pub const fn record_size(len: u32) -> u64 {
+    align_up(REC_HDR_SIZE as u64 + len as u64, REC_ALIGN)
+}
+
+pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c::crc32c(data)
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FormatError {
+    #[error("buffer too short")]
+    Short,
+    #[error("bad magic")]
+    BadMagic,
+    #[error("bad CRC")]
+    BadCrc,
+    #[error("unsupported version {0}")]
+    Version(u16),
+    #[error("unsupported incompatible features {0:#x}")]
+    Incompat(u32),
+    #[error("invalid field: {0}")]
+    Invalid(&'static str),
+}
+
+type Result<T> = std::result::Result<T, FormatError>;
+
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Write CRC32C of bytes `8..` into bytes `4..8` of a 4 KiB block.
+fn seal(block: &mut Block) {
+    let c = crc32c(&block[8..]);
+    block[4..8].copy_from_slice(&c.to_le_bytes());
+}
+
+/// Check magic and CRC of a 4 KiB block.
+fn check_block(b: &[u8], magic: u32) -> Result<()> {
+    if b.len() < BLOCK_SIZE {
+        return Err(FormatError::Short);
+    }
+    if le_u32(b, 0) != magic {
+        return Err(FormatError::BadMagic);
+    }
+    if le_u32(b, 4) != crc32c(&b[8..BLOCK_SIZE]) {
+        return Err(FormatError::BadCrc);
+    }
+    Ok(())
+}
+
+fn new_block() -> Box<Block> {
+    Box::new([0u8; BLOCK_SIZE])
+}
+
+// ---------------------------------------------------------------------------
+// Superblock (§2)
+// ---------------------------------------------------------------------------
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct LogDescRaw {
+    log_id: U16,
+    rsvd0: U16,
+    first_seg: U32,
+    nsegs: U32,
+    rsvd1: U32,
+    name: [u8; LOG_NAME_LEN],
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct SuperblockRaw {
+    magic: U32,
+    crc: U32,
+    version: U16,
+    nlogs: U16,
+    incompat: U32,
+    vol_uuid: [u8; 16],
+    sector_size: U32,
+    pad_unit: U32,
+    seg_size: U32,
+    compat: U32,
+    dev_bytes: U64,
+    created_ns: U64,
+    logs: [LogDescRaw; MAX_LOGS],
+}
+
+const _: () = assert!(size_of::<LogDescRaw>() == 64);
+const _: () = assert!(size_of::<SuperblockRaw>() == 64 + 64 * MAX_LOGS);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogDesc {
+    pub log_id: u16,
+    /// First segment (absolute segment number on the device).
+    pub first_seg: u32,
+    pub nsegs: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Superblock {
+    pub vol_uuid: [u8; 16],
+    pub pad_unit: u32,
+    pub seg_size: u32,
+    pub dev_bytes: u64,
+    pub created_ns: u64,
+    pub compat: u32,
+    pub logs: Vec<LogDesc>,
+}
+
+impl Superblock {
+    /// Number of whole segments on the device.
+    pub fn total_segs(&self) -> u64 {
+        self.dev_bytes / self.seg_size as u64
+    }
+
+    /// Absolute segment number holding the backup superblock.
+    pub fn sb1_seg(&self) -> u64 {
+        self.total_segs() - 1
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        use FormatError::Invalid;
+        let s = self.seg_size;
+        if !s.is_power_of_two() || !(MIN_SEG_SIZE..=MAX_SEG_SIZE).contains(&s) {
+            return Err(Invalid("seg_size"));
+        }
+        let p = self.pad_unit;
+        if !p.is_power_of_two() || p < SECTOR_SIZE || p > BLOCK_SIZE as u32 {
+            return Err(Invalid("pad_unit"));
+        }
+        if self.logs.is_empty() || self.logs.len() > MAX_LOGS {
+            return Err(Invalid("nlogs"));
+        }
+        let total = self.total_segs();
+        if total < 4 {
+            return Err(Invalid("device too small"));
+        }
+        let mut next_free = 1u64; // segment 0 is SB0
+        for (i, l) in self.logs.iter().enumerate() {
+            if l.log_id as usize != i {
+                return Err(Invalid("log_id"));
+            }
+            if l.nsegs < 2 {
+                return Err(Invalid("log nsegs"));
+            }
+            if (l.first_seg as u64) < next_free {
+                return Err(Invalid("log overlap"));
+            }
+            next_free = l.first_seg as u64 + l.nsegs as u64;
+            if l.name.len() > LOG_NAME_LEN {
+                return Err(Invalid("log name"));
+            }
+        }
+        if next_free > self.sb1_seg() {
+            return Err(Invalid("logs overlap SB1"));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Box<Block>> {
+        self.validate()?;
+        let mut raw = SuperblockRaw::new_zeroed();
+        raw.magic.set(MAGIC_SB);
+        raw.version.set(VERSION);
+        raw.nlogs.set(self.logs.len() as u16);
+        raw.vol_uuid = self.vol_uuid;
+        raw.sector_size.set(SECTOR_SIZE);
+        raw.pad_unit.set(self.pad_unit);
+        raw.seg_size.set(self.seg_size);
+        raw.compat.set(self.compat);
+        raw.dev_bytes.set(self.dev_bytes);
+        raw.created_ns.set(self.created_ns);
+        for (r, l) in raw.logs.iter_mut().zip(&self.logs) {
+            r.log_id.set(l.log_id);
+            r.first_seg.set(l.first_seg);
+            r.nsegs.set(l.nsegs);
+            r.name[..l.name.len()].copy_from_slice(l.name.as_bytes());
+        }
+        let mut b = new_block();
+        b[..size_of::<SuperblockRaw>()].copy_from_slice(raw.as_bytes());
+        seal(&mut b);
+        Ok(b)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        check_block(b, MAGIC_SB)?;
+        let (raw, _) = SuperblockRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        if raw.version.get() != VERSION {
+            return Err(FormatError::Version(raw.version.get()));
+        }
+        if raw.incompat.get() != 0 {
+            return Err(FormatError::Incompat(raw.incompat.get()));
+        }
+        if raw.sector_size.get() != SECTOR_SIZE {
+            return Err(FormatError::Invalid("sector_size"));
+        }
+        let nlogs = raw.nlogs.get() as usize;
+        if nlogs == 0 || nlogs > MAX_LOGS {
+            return Err(FormatError::Invalid("nlogs"));
+        }
+        let mut logs = Vec::with_capacity(nlogs);
+        for r in &raw.logs[..nlogs] {
+            let end = r.name.iter().position(|&c| c == 0).unwrap_or(LOG_NAME_LEN);
+            let name = std::str::from_utf8(&r.name[..end]).map_err(|_| FormatError::Invalid("log name"))?.to_owned();
+            logs.push(LogDesc { log_id: r.log_id.get(), first_seg: r.first_seg.get(), nsegs: r.nsegs.get(), name });
+        }
+        let sb = Superblock {
+            vol_uuid: raw.vol_uuid,
+            pad_unit: raw.pad_unit.get(),
+            seg_size: raw.seg_size.get(),
+            dev_bytes: raw.dev_bytes.get(),
+            created_ns: raw.created_ns.get(),
+            compat: raw.compat.get(),
+            logs,
+        };
+        sb.validate()?;
+        Ok(sb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointers and segment header (§3.1)
+// ---------------------------------------------------------------------------
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct PtrRaw {
+    seg_idx: U32,
+    offset: U32,
+    seg_seq: U64,
+    pts: I64,
+}
+
+/// Reference to a record (its first fragment). Valid only while the segment
+/// at `seg_idx` still carries `seg_seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ptr {
+    pub seg_idx: u32,
+    pub offset: u32,
+    pub seg_seq: u64,
+    pub pts: i64,
+}
+
+impl PtrRaw {
+    fn from_opt(p: Option<Ptr>) -> Self {
+        let mut r = PtrRaw::new_zeroed();
+        if let Some(p) = p {
+            r.seg_idx.set(p.seg_idx);
+            r.offset.set(p.offset);
+            r.seg_seq.set(p.seg_seq);
+            r.pts.set(p.pts);
+        }
+        r
+    }
+    /// `seg_seq == 0` encodes "none" (sequence numbers start at 1).
+    fn to_opt(self) -> Option<Ptr> {
+        (self.seg_seq.get() != 0).then(|| Ptr {
+            seg_idx: self.seg_idx.get(),
+            offset: self.offset.get(),
+            seg_seq: self.seg_seq.get(),
+            pts: self.pts.get(),
+        })
+    }
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct StreamPtrsRaw {
+    last_kf: PtrRaw,
+    last_rap: PtrRaw,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamPtrs {
+    pub last_kf: Option<Ptr>,
+    pub last_rap: Option<Ptr>,
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct SegHeaderRaw {
+    magic: U32,
+    crc: U32,
+    version: U16,
+    log_id: U16,
+    flags: U32,
+    vol_uuid: [u8; 16],
+    seg_seq: U64,
+    seg_idx: U32,
+    nstreams: U16,
+    rsvd0: U16,
+    t_first: I64,
+    epoch: U32,
+    rsvd1: U32,
+    streams: [StreamPtrsRaw; MAX_STREAMS],
+}
+
+const _: () = assert!(size_of::<PtrRaw>() == 24);
+const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_STREAMS);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegHeader {
+    pub log_id: u16,
+    pub flags: u32,
+    pub vol_uuid: [u8; 16],
+    /// Per-log, strictly increasing, starts at 1, never reused.
+    pub seg_seq: u64,
+    /// Physical index within the log.
+    pub seg_idx: u32,
+    pub t_first: i64,
+    pub epoch: u32,
+    /// Index = stream id; length ≤ `MAX_STREAMS`.
+    pub streams: Vec<StreamPtrs>,
+}
+
+impl SegHeader {
+    pub fn encode(&self) -> Result<Box<Block>> {
+        if self.seg_seq == 0 {
+            return Err(FormatError::Invalid("seg_seq"));
+        }
+        if self.streams.len() > MAX_STREAMS {
+            return Err(FormatError::Invalid("nstreams"));
+        }
+        let mut raw = SegHeaderRaw::new_zeroed();
+        raw.magic.set(MAGIC_SEG);
+        raw.version.set(VERSION);
+        raw.log_id.set(self.log_id);
+        raw.flags.set(self.flags);
+        raw.vol_uuid = self.vol_uuid;
+        raw.seg_seq.set(self.seg_seq);
+        raw.seg_idx.set(self.seg_idx);
+        raw.nstreams.set(self.streams.len() as u16);
+        raw.t_first.set(self.t_first);
+        raw.epoch.set(self.epoch);
+        for (r, s) in raw.streams.iter_mut().zip(&self.streams) {
+            r.last_kf = PtrRaw::from_opt(s.last_kf);
+            r.last_rap = PtrRaw::from_opt(s.last_rap);
+        }
+        let mut b = new_block();
+        b[..size_of::<SegHeaderRaw>()].copy_from_slice(raw.as_bytes());
+        seal(&mut b);
+        Ok(b)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        check_block(b, MAGIC_SEG)?;
+        let (raw, _) = SegHeaderRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        if raw.version.get() != VERSION {
+            return Err(FormatError::Version(raw.version.get()));
+        }
+        let n = raw.nstreams.get() as usize;
+        if n > MAX_STREAMS {
+            return Err(FormatError::Invalid("nstreams"));
+        }
+        if raw.seg_seq.get() == 0 {
+            return Err(FormatError::Invalid("seg_seq"));
+        }
+        Ok(SegHeader {
+            log_id: raw.log_id.get(),
+            flags: raw.flags.get(),
+            vol_uuid: raw.vol_uuid,
+            seg_seq: raw.seg_seq.get(),
+            seg_idx: raw.seg_idx.get(),
+            t_first: raw.t_first.get(),
+            epoch: raw.epoch.get(),
+            streams: raw.streams[..n]
+                .iter()
+                .map(|s| StreamPtrs { last_kf: s.last_kf.to_opt(), last_rap: s.last_rap.to_opt() })
+                .collect(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Records (§3.2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FType {
+    Key = 1,
+    SeekP = 2,
+    Other = 3,
+    Info = 4,
+    Pad = 5,
+}
+
+impl FType {
+    /// Random-access point: indexed in the segment summary.
+    pub fn is_rap(self) -> bool {
+        matches!(self, FType::Key | FType::SeekP)
+    }
+}
+
+impl TryFrom<u8> for FType {
+    type Error = FormatError;
+    fn try_from(v: u8) -> Result<Self> {
+        Ok(match v {
+            1 => FType::Key,
+            2 => FType::SeekP,
+            3 => FType::Other,
+            4 => FType::Info,
+            5 => FType::Pad,
+            _ => return Err(FormatError::Invalid("ftype")),
+        })
+    }
+}
+
+/// Record flag bits.
+pub mod rflags {
+    pub const FRAG_FIRST: u16 = 1 << 0;
+    pub const FRAG_MID: u16 = 1 << 1;
+    pub const FRAG_LAST: u16 = 1 << 2;
+    pub const CLOCK_DISCONT: u16 = 1 << 3;
+    pub const FRAG_MASK: u16 = FRAG_FIRST | FRAG_MID | FRAG_LAST;
+    pub const KNOWN: u16 = FRAG_MASK | CLOCK_DISCONT;
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct RecordHeaderRaw {
+    magic: U32,
+    hdr_crc: U32,
+    seg_seq: U64,
+    rec_idx: U32,
+    len: U32,
+    prev_len: U32,
+    stream_id: u8,
+    ftype: u8,
+    flags: U16,
+    pts: I64,
+    dts: I64,
+    t_key: I64,
+    payload_crc: U32,
+    total_len: U32,
+}
+
+const _: () = assert!(size_of::<RecordHeaderRaw>() == REC_HDR_SIZE);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordHeader {
+    pub seg_seq: u64,
+    pub rec_idx: u32,
+    /// Payload bytes in this fragment.
+    pub len: u32,
+    /// On-disk size of the previous record in this segment (0 for the first).
+    pub prev_len: u32,
+    pub stream_id: u8,
+    pub ftype: FType,
+    pub flags: u16,
+    pub pts: i64,
+    pub dts: i64,
+    pub t_key: i64,
+    /// CRC32C of this fragment's payload (0 for PAD; not checked).
+    pub payload_crc: u32,
+    /// Full payload length across all fragments.
+    pub total_len: u32,
+}
+
+impl RecordHeader {
+    pub fn size_on_disk(&self) -> u64 {
+        record_size(self.len)
+    }
+
+    pub fn is_fragment(&self) -> bool {
+        self.flags & rflags::FRAG_MASK != 0
+    }
+
+    fn check_fields(&self) -> Result<()> {
+        if self.seg_seq == 0 {
+            return Err(FormatError::Invalid("seg_seq"));
+        }
+        if self.flags & !rflags::KNOWN != 0 {
+            return Err(FormatError::Invalid("flags"));
+        }
+        let frag = self.flags & rflags::FRAG_MASK;
+        if frag != 0 && frag.count_ones() != 1 {
+            return Err(FormatError::Invalid("fragment flags"));
+        }
+        if frag == 0 && self.len != self.total_len {
+            return Err(FormatError::Invalid("len != total_len"));
+        }
+        if self.len > self.total_len {
+            return Err(FormatError::Invalid("len > total_len"));
+        }
+        if self.ftype == FType::Pad && (self.stream_id != PAD_STREAM || frag != 0) {
+            return Err(FormatError::Invalid("pad"));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<[u8; REC_HDR_SIZE]> {
+        self.check_fields()?;
+        let raw = RecordHeaderRaw {
+            magic: MAGIC_REC.into(),
+            hdr_crc: 0.into(),
+            seg_seq: self.seg_seq.into(),
+            rec_idx: self.rec_idx.into(),
+            len: self.len.into(),
+            prev_len: self.prev_len.into(),
+            stream_id: self.stream_id,
+            ftype: self.ftype as u8,
+            flags: self.flags.into(),
+            pts: self.pts.into(),
+            dts: self.dts.into(),
+            t_key: self.t_key.into(),
+            payload_crc: self.payload_crc.into(),
+            total_len: self.total_len.into(),
+        };
+        let mut out = [0u8; REC_HDR_SIZE];
+        out.copy_from_slice(raw.as_bytes());
+        let c = crc32c(&out[8..]);
+        out[4..8].copy_from_slice(&c.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decode and validate a header (magic, header CRC, field sanity).
+    /// Does not check the payload; see [`RecordHeader::verify_payload`].
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < REC_HDR_SIZE {
+            return Err(FormatError::Short);
+        }
+        if le_u32(b, 0) != MAGIC_REC {
+            return Err(FormatError::BadMagic);
+        }
+        if le_u32(b, 4) != crc32c(&b[8..REC_HDR_SIZE]) {
+            return Err(FormatError::BadCrc);
+        }
+        let (raw, _) = RecordHeaderRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        let h = RecordHeader {
+            seg_seq: raw.seg_seq.get(),
+            rec_idx: raw.rec_idx.get(),
+            len: raw.len.get(),
+            prev_len: raw.prev_len.get(),
+            stream_id: raw.stream_id,
+            ftype: FType::try_from(raw.ftype)?,
+            flags: raw.flags.get(),
+            pts: raw.pts.get(),
+            dts: raw.dts.get(),
+            t_key: raw.t_key.get(),
+            payload_crc: raw.payload_crc.get(),
+            total_len: raw.total_len.get(),
+        };
+        h.check_fields()?;
+        Ok(h)
+    }
+
+    pub fn verify_payload(&self, payload: &[u8]) -> bool {
+        self.ftype == FType::Pad || (payload.len() == self.len as usize && crc32c(payload) == self.payload_crc)
+    }
+}
+
+/// Append a complete record (header, payload, zero padding to `REC_ALIGN`)
+/// to `out`. Sets `hdr.len`, `hdr.payload_crc`, and — for non-fragments —
+/// `hdr.total_len`. Returns the on-disk size.
+pub fn encode_record(hdr: &mut RecordHeader, payload: &[u8], out: &mut Vec<u8>) -> Result<u64> {
+    let len = u32::try_from(payload.len()).map_err(|_| FormatError::Invalid("len"))?;
+    hdr.len = len;
+    if hdr.flags & rflags::FRAG_MASK == 0 {
+        hdr.total_len = len;
+    }
+    hdr.payload_crc = if hdr.ftype == FType::Pad { 0 } else { crc32c(payload) };
+    let h = hdr.encode()?;
+    let size = record_size(len);
+    out.extend_from_slice(&h);
+    out.extend_from_slice(payload);
+    out.resize(out.len() + (size as usize - REC_HDR_SIZE - payload.len()), 0);
+    Ok(size)
+}
+
+/// Append a PAD record occupying exactly `size` bytes (≥ `REC_HDR_SIZE`,
+/// multiple of `REC_ALIGN`).
+pub fn encode_pad(seg_seq: u64, rec_idx: u32, prev_len: u32, size: u64, out: &mut Vec<u8>) -> Result<()> {
+    if size < REC_HDR_SIZE as u64 || size % REC_ALIGN != 0 {
+        return Err(FormatError::Invalid("pad size"));
+    }
+    let len = u32::try_from(size - REC_HDR_SIZE as u64).map_err(|_| FormatError::Invalid("pad size"))?;
+    let hdr = RecordHeader {
+        seg_seq,
+        rec_idx,
+        len,
+        prev_len,
+        stream_id: PAD_STREAM,
+        ftype: FType::Pad,
+        flags: 0,
+        pts: 0,
+        dts: 0,
+        t_key: 0,
+        payload_crc: 0,
+        total_len: len,
+    };
+    out.extend_from_slice(&hdr.encode()?);
+    out.resize(out.len() + len as usize, 0);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Segment summary (§3.3)
+// ---------------------------------------------------------------------------
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct SummaryRaw {
+    magic: U32,
+    crc: U32,
+    seg_seq: U64,
+    t_last: I64,
+    nrecs: U32,
+    nraps: U16,
+    flags: U16,
+    epoch_last: U32,
+    rsvd: U32,
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct RapRaw {
+    offset: U32,
+    stream_id: u8,
+    ftype: u8,
+    rsvd: U16,
+    pts: I64,
+    t_key: I64,
+}
+
+const _: () = assert!(size_of::<SummaryRaw>() == 40);
+const _: () = assert!(size_of::<RapRaw>() == 24);
+
+pub const MAX_RAPS: usize = (BLOCK_SIZE - size_of::<SummaryRaw>()) / size_of::<RapRaw>();
+
+pub mod sflags {
+    pub const TRUNCATED: u16 = 1 << 0;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RapEntry {
+    pub offset: u32,
+    pub stream_id: u8,
+    pub ftype: FType,
+    pub pts: i64,
+    pub t_key: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub seg_seq: u64,
+    pub t_last: i64,
+    pub nrecs: u32,
+    pub flags: u16,
+    pub epoch_last: u32,
+    pub raps: Vec<RapEntry>,
+}
+
+impl Summary {
+    pub fn is_truncated(&self) -> bool {
+        self.flags & sflags::TRUNCATED != 0
+    }
+
+    /// Encode; RAP tables longer than `MAX_RAPS` are truncated and flagged.
+    pub fn encode(&self) -> Result<Box<Block>> {
+        if self.seg_seq == 0 {
+            return Err(FormatError::Invalid("seg_seq"));
+        }
+        let n = self.raps.len().min(MAX_RAPS);
+        let mut flags = self.flags;
+        if self.raps.len() > MAX_RAPS {
+            flags |= sflags::TRUNCATED;
+        }
+        let raw = SummaryRaw {
+            magic: MAGIC_SUM.into(),
+            crc: 0.into(),
+            seg_seq: self.seg_seq.into(),
+            t_last: self.t_last.into(),
+            nrecs: self.nrecs.into(),
+            nraps: (n as u16).into(),
+            flags: flags.into(),
+            epoch_last: self.epoch_last.into(),
+            rsvd: 0.into(),
+        };
+        let mut b = new_block();
+        let hs = size_of::<SummaryRaw>();
+        b[..hs].copy_from_slice(raw.as_bytes());
+        for (i, r) in self.raps[..n].iter().enumerate() {
+            let rr = RapRaw {
+                offset: r.offset.into(),
+                stream_id: r.stream_id,
+                ftype: r.ftype as u8,
+                rsvd: 0.into(),
+                pts: r.pts.into(),
+                t_key: r.t_key.into(),
+            };
+            let o = hs + i * size_of::<RapRaw>();
+            b[o..o + size_of::<RapRaw>()].copy_from_slice(rr.as_bytes());
+        }
+        seal(&mut b);
+        Ok(b)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        check_block(b, MAGIC_SUM)?;
+        let (raw, rest) = SummaryRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        let n = raw.nraps.get() as usize;
+        if n > MAX_RAPS {
+            return Err(FormatError::Invalid("nraps"));
+        }
+        let (raps_raw, _) = <[RapRaw]>::ref_from_prefix_with_elems(rest, n).map_err(|_| FormatError::Short)?;
+        let mut raps = Vec::with_capacity(n);
+        for r in raps_raw {
+            let ftype = FType::try_from(r.ftype)?;
+            if !ftype.is_rap() {
+                return Err(FormatError::Invalid("rap ftype"));
+            }
+            raps.push(RapEntry {
+                offset: r.offset.get(),
+                stream_id: r.stream_id,
+                ftype,
+                pts: r.pts.get(),
+                t_key: r.t_key.get(),
+            });
+        }
+        if raw.seg_seq.get() == 0 {
+            return Err(FormatError::Invalid("seg_seq"));
+        }
+        Ok(Summary {
+            seg_seq: raw.seg_seq.get(),
+            t_last: raw.t_last.get(),
+            nrecs: raw.nrecs.get(),
+            flags: raw.flags.get(),
+            epoch_last: raw.epoch_last.get(),
+            raps,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

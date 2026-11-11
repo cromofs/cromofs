@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/vffs-format", "crates/vffs", "crates/vffs-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = ""
+rust-version = "1.85"
+
+[workspace.dependencies]
+vffs-format = { path = "crates/vffs-format" }
+vffs = { path = "crates/vffs" }
+zerocopy = { version = "0.8", features = ["derive"] }
+crc32c = "0.6"
+thiserror = "2"
+rand = "0.9"
+proptest = "1"
+libc = "0.2"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
