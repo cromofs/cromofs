@@ -175,3 +175,42 @@ fn reclaimed_segments_read_as_holes() {
         assert!(cur.contains(&f));
     }
 }
+
+#[test]
+fn incremental_refresh_matches_build() {
+    let dev = setup(16);
+    let mut r = recorder(&dev);
+    let mut g = Gen::new(5);
+    let mut rng = StdRng::seed_from_u64(55);
+    let vol = Volume::open(&dev).unwrap();
+    let mut rd = LogReader::open(&vol, 0).unwrap();
+    let cache = vffs::SegCache::new(4);
+    rd.set_cache(Some(cache.clone()));
+    let mut refreshes = 0;
+    for i in 0..40_000 {
+        if i % 9000 == 4321 {
+            g.wall -= 600 * SEC; // new epoch
+        }
+        g.step(&mut r, i % 7000 < 2000);
+        // Mostly short gaps; sometimes more than a lap (full rebuild path).
+        let check = if i % 15_000 == 14_999 { true } else { rng.random_ratio(1, 150) };
+        if !check {
+            continue;
+        }
+        if rng.random_bool(0.5) {
+            r.commit().unwrap();
+        }
+        // Prime the cache with segments that are about to grow.
+        let _ = rd.frames_from(vffs::Pos { seg_seq: 0, seg_idx: 0, offset: 0 }).count();
+        rd.refresh().unwrap();
+        refreshes += 1;
+        let fresh = LogReader::open(&vol, 0).unwrap();
+        assert_eq!(rd.index().entries, fresh.index().entries, "entries after step {i}");
+        assert_eq!(rd.index().spans, fresh.index().spans, "spans after step {i}");
+        let start = vffs::Pos { seg_seq: 0, seg_idx: 0, offset: 0 };
+        let via_cache: Vec<_> = rd.frames_from(start).collect();
+        let direct: Vec<_> = fresh.frames_from(start).collect();
+        assert_eq!(via_cache, direct, "frames through the cache after step {i}");
+    }
+    assert!(refreshes > 100, "{refreshes}");
+}

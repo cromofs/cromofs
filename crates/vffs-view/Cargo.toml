@@ -1,0 +1,17 @@
+[package]
+name = "vffs-view"
+description = "VFFS playback views: fragmented-MP4 clips synthesized on demand from the log, and a by-time file tree (used by export and the FUSE mount)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vffs.workspace = true
+vffs-format.workspace = true
+vffs-media.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+vffs = { workspace = true, features = ["sim"] }
+rand.workspace = true

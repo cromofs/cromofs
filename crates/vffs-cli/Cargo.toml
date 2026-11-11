@@ -10,9 +10,17 @@ rust-version.workspace = true
 name = "vffs"
 path = "src/main.rs"
 
+[features]
+# `vffs mount`: needs FUSE (Linux: fusermount3; macOS: macFUSE).
+fuse = ["dep:vffs-fuse"]
+# Type-check `mount` on macOS without macFUSE (mounting then fails).
+fuse-macos-no-mount = ["fuse", "vffs-fuse/no-libfuse"]
+
 [dependencies]
 vffs.workspace = true
 vffs-format.workspace = true
 vffs-media.workspace = true
+vffs-view.workspace = true
+vffs-fuse = { workspace = true, optional = true }
 clap.workspace = true
 anyhow.workspace = true

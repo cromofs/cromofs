@@ -1,7 +1,6 @@
 //! `vffs` command-line tool: mkfs, info, dump, synth, ingest, export, ls.
 
 mod media;
-mod timefmt;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -128,6 +127,38 @@ enum Cmd {
     },
     /// List logs: streams, clock epochs and their time ranges (builds the index).
     Ls { target: PathBuf },
+    /// Mount the by-time tree read-only with FUSE (build with --features fuse).
+    #[cfg(feature = "fuse")]
+    Mount {
+        target: PathBuf,
+        mountpoint: PathBuf,
+        /// Check for newly recorded data at most every N seconds (0: never).
+        #[arg(long, default_value_t = 5)]
+        refresh_secs: u64,
+        /// Let other users read the mount (needs user_allow_other in /etc/fuse.conf).
+        #[arg(long)]
+        allow_other: bool,
+        /// Extra FUSE mount option, repeatable (e.g. -o backend=fskit for macFUSE without its kext).
+        #[arg(short = 'o', value_name = "OPTION")]
+        options: Vec<String>,
+        #[command(flatten)]
+        view: ViewOpts,
+    },
+    /// Browse the by-time tree that `mount` serves, without FUSE: list a
+    /// directory, or write a file with -o.
+    /// Paths look like /main/2026-11-10/12/12-00-00.mp4.
+    View {
+        target: PathBuf,
+        #[arg(default_value = "/")]
+        path: String,
+        /// Show sizes (lays out every listed file).
+        #[arg(short, long)]
+        long: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[command(flatten)]
+        view: ViewOpts,
+    },
     /// Inspect segments of a log (read-only).
     Dump {
         target: PathBuf,
@@ -151,8 +182,9 @@ fn main() -> Result<()> {
         Cmd::Synth { target, log, seconds, bitrate, fps, gop } => cmd_synth(&target, log, seconds, bitrate, fps, gop),
         Cmd::Dump { target, log, seg, limit } => cmd_dump(&target, log, seg, limit),
         Cmd::Ingest { target, video, codec, fps, log, stream, audio, audio_log, audio_stream, start, commit_ms } => {
-            let start_ns =
-                start.map(|s| timefmt::parse_abs(&s).with_context(|| format!("bad --start '{s}'"))).transpose()?;
+            let start_ns = start
+                .map(|s| vffs_view::timefmt::parse_abs(&s).with_context(|| format!("bad --start '{s}'")))
+                .transpose()?;
             media::ingest(media::IngestArgs {
                 target: &target,
                 video: &video,
@@ -180,6 +212,51 @@ fn main() -> Result<()> {
             })
         }
         Cmd::Ls { target } => media::ls(&target),
+        #[cfg(feature = "fuse")]
+        Cmd::Mount { target, mountpoint, refresh_secs, allow_other, options, view } => {
+            let dev = FileDev::open(&target, false).with_context(|| format!("opening {}", target.display()))?;
+            // The mount serves until unmounted; the volume lives as long as the process.
+            let vol: &'static Volume<FileDev> = Box::leak(Box::new(Volume::open(dev)?));
+            let opts = vffs_fuse::MountOpts {
+                refresh: std::time::Duration::from_secs(refresh_secs),
+                allow_other,
+                extra: options.iter().flat_map(|o| o.split(',')).map(str::to_string).collect(),
+            };
+            println!("serving {} at {} (unmount to stop)", target.display(), mountpoint.display());
+            vffs_fuse::mount(vffs_view::View::new(vol, view.config()), &mountpoint, opts)
+                .with_context(|| format!("mounting at {}", mountpoint.display()))
+        }
+        Cmd::View { target, path, long, out, view } => {
+            media::view(media::ViewArgs { target: &target, path: &path, long, out: out.as_deref(), cfg: view.config() })
+        }
+    }
+}
+
+/// Options shared by `view` and `mount`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct ViewOpts {
+    /// Seconds of recording per file.
+    #[arg(long, default_value_t = 60)]
+    file_secs: u32,
+    /// Audio source as LOG:STREAM (default: auto-detect AAC).
+    #[arg(long, value_parser = parse_log_stream, conflicts_with = "no_audio")]
+    audio: Option<(u16, u8)>,
+    #[arg(long)]
+    no_audio: bool,
+}
+
+impl ViewOpts {
+    pub(crate) fn config(&self) -> vffs_view::ViewConfig {
+        use vffs_view::AudioSel;
+        vffs_view::ViewConfig {
+            file_secs: self.file_secs.max(1),
+            audio: match (self.no_audio, self.audio) {
+                (true, _) => AudioSel::Off,
+                (_, Some((l, s))) => AudioSel::Fixed(l, s),
+                _ => AudioSel::Auto,
+            },
+            ..Default::default()
+        }
     }
 }
 

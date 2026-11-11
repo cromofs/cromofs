@@ -4,12 +4,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use vffs::format::{FType, StreamInfo, StreamKind};
-use vffs::{BlockDev, EpochSpan, FileDev, Frame, LogFrame, LogReader, Recorder, Volume, WriterConfig};
+use vffs::{EpochSpan, FileDev, Frame, LogReader, Recorder, Volume, WriterConfig};
 use vffs_media::adts;
 use vffs_media::h26x::{self, Codec, ParamSets};
-use vffs_media::mp4::{self, Sample, Track, TrackKind, TrackRun};
-
-use crate::timefmt;
+use vffs_view::{Clip, ClipSpec, Logs, Node, View, ViewConfig, timefmt};
 
 const NS: i64 = 1_000_000_000;
 const VIDEO_TB: u32 = 90_000;
@@ -258,206 +256,92 @@ fn resolve_time(spans: &[EpochSpan], at: &str, epoch: Option<u32>) -> Result<(Ep
     Ok((span, t))
 }
 
-/// Per-log readers, each index built at most once (a full build probes
-/// every segment header).
-struct Readers<'a, D: BlockDev> {
-    vol: &'a Volume<D>,
-    cells: Vec<std::cell::OnceCell<LogReader<'a, D>>>,
-}
-
-impl<'a, D: BlockDev> Readers<'a, D> {
-    fn new(vol: &'a Volume<D>) -> Self {
-        Readers { vol, cells: (0..vol.superblock().logs.len()).map(|_| Default::default()).collect() }
-    }
-
-    fn get(&self, log: u16) -> Result<&LogReader<'a, D>> {
-        let cell = self.cells.get(log as usize).with_context(|| format!("no log {log}"))?;
-        if cell.get().is_none() {
-            let _ = cell.set(LogReader::open(self.vol, log)?);
-        }
-        Ok(cell.get().unwrap())
-    }
-
-    /// The first log/stream whose latest config is audio, trying `first` first.
-    fn find_audio(&self, first: u16) -> Result<Option<(u16, u8)>> {
-        let mut order: Vec<u16> = vec![first];
-        order.extend((0..self.cells.len() as u16).filter(|&l| l != first));
-        for l in order {
-            if let Some((id, _)) = self.get(l)?.latest_streams().into_iter().find(|(_, s)| s.kind == StreamKind::Audio)
-            {
-                return Ok(Some((l, id)));
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// Durations from successive decode times; the last sample repeats the previous duration.
-fn samples(frames: &[LogFrame], scale: i64, sync: impl Fn(&LogFrame) -> bool, nominal: u32) -> Vec<Sample> {
-    (0..frames.len())
-        .map(|i| {
-            let d = frames.get(i + 1).map(|n| (n.dts - frames[i].dts) * scale);
-            let d = d.or_else(|| i.checked_sub(1).map(|p| (frames[i].dts - frames[p].dts) * scale));
-            Sample {
-                duration: d.filter(|&d| d > 0).map_or(nominal, |d| d as u32),
-                size: frames[i].data.len() as u32,
-                sync: sync(&frames[i]),
-                cts_offset: ((frames[i].pts - frames[i].dts) * scale) as i32,
-            }
-        })
-        .collect()
-}
-
 pub fn export(a: ExportArgs) -> Result<()> {
     let dev = FileDev::open(a.target, false).with_context(|| format!("opening {}", a.target.display()))?;
     let vol = Volume::open(dev)?;
-    let readers = Readers::new(&vol);
-    let rd = readers.get(a.log)?;
+    let logs = Logs::new(&vol, 8);
+    let rd = logs.get(a.log)?;
     let (span, t) = resolve_time(&rd.index().spans, a.at, a.epoch)?;
-    let rap = rd
-        .find_time(a.stream, t)
-        .into_iter()
-        .find(|r| r.epoch == span.epoch)
-        .with_context(|| format!("no keyframe for stream {} near {}", a.stream, timefmt::format(t)))?;
-    let vinfo = rd.stream_info(rap.pos, a.stream).context("no stream info for the video stream")?;
-    let codec = Codec::from_fourcc(&vinfo.codec)
-        .with_context(|| format!("unsupported video codec {:?}", String::from_utf8_lossy(&vinfo.codec)))?;
-    let t_end = t + a.duration_ns;
-
-    // Video: KEY (then SEEK_P) and forward, within the epoch, until t_end.
-    let mut video: Vec<LogFrame> = rd
-        .decode_from(&rap)
-        .context("keyframe for that time is no longer readable")?
-        .take_while(|f| f.epoch == span.epoch && f.t_key <= t_end)
-        .collect();
-    let mut changed = false;
-    if rap.ftype == FType::SeekP && video.len() >= 2 {
-        // The KEY only feeds the decoder: place it one tick before the SEEK_P.
-        video[0].dts = video[1].dts - 1;
-        video[0].pts = video[0].dts;
-    }
-    for f in &video {
-        if f.ftype == FType::Key && rd.stream_info(f.pos(), a.stream).is_some_and(|s| s != vinfo) {
-            changed = true;
-        }
-    }
-    if changed {
-        eprintln!("warning: stream config changes within the export; output uses the first");
-    }
-    if video.is_empty() {
-        bail!("no frames");
-    }
-    // Wall time of the first displayed frame (the RAP).
-    let origin_t = rap.t_key;
-
-    // Audio: same wall-clock range, from its own log.
-    let audio_src = match a.audio {
+    let audio = match a.audio {
         Some(x) => x,
-        None => readers.find_audio(a.log)?,
+        None => logs.find_audio(a.log)?,
     };
-    let mut audio: Vec<LogFrame> = Vec::new();
-    let mut ainfo = None;
-    if let Some((alog, astream)) = audio_src {
-        let ard = readers.get(alog)?;
-        // Prefer the same epoch number; else the latest covering span.
-        let aspan = ard
-            .index()
-            .spans
-            .iter()
-            .rev()
-            .filter(|s| s.covers(origin_t))
-            .max_by_key(|s| s.epoch == span.epoch)
-            .copied();
-        if let Some(aspan) = aspan {
-            audio = ard
-                .frames_at_time(&aspan, origin_t)
-                .filter(|f| f.stream_id == astream && f.epoch == aspan.epoch)
-                .skip_while(|f| f.t_key < origin_t)
-                .take_while(|f| f.t_key <= t_end)
-                .collect();
-            ainfo = audio.first().and_then(|f| ard.stream_info(f.pos(), astream));
-        }
-        if ainfo.as_ref().is_none_or(|s| &s.codec != b"mp4a") {
-            if a.audio.is_some() {
-                eprintln!("warning: no AAC audio found for that time");
-            }
-            audio.clear();
-            ainfo = None;
-        }
+    let spec = ClipSpec { log: a.log, stream: a.stream, epoch: span.epoch, t_from: t, t_to: t + a.duration_ns, audio };
+    let clip = Clip::build(&logs, &spec)?;
+    let out = std::fs::File::create(a.out).with_context(|| format!("creating {}", a.out.display()))?;
+    clip.write_to(&logs, std::io::BufWriter::new(out)).with_context(|| format!("writing {}", a.out.display()))?;
+    let i = &clip.info;
+    for w in &i.warnings {
+        eprintln!("warning: {w}");
     }
-
-    // Tracks.
-    let vscale = vinfo.timebase_num.max(1) as i64;
-    let mut tracks = vec![Track {
-        id: 1,
-        timescale: vinfo.timebase_den,
-        kind: TrackKind::Video {
-            codec,
-            width: vinfo.width,
-            height: vinfo.height,
-            config: vinfo.extradata.clone(),
-        },
-    }];
-    if let Some(ai) = &ainfo {
-        tracks.push(Track {
-            id: 2,
-            timescale: ai.timebase_den,
-            kind: TrackKind::Aac { sample_rate: ai.sample_rate, channels: ai.channels, asc: ai.extradata.clone() },
-        });
+    if a.audio.is_some_and(|x| x.is_some()) && i.audio_frames == 0 {
+        eprintln!("warning: no AAC audio found for that time");
     }
-    let mut out = mp4::init_segment(&tracks);
-
-    // Fragments: one per keyframe-delimited run of video, with the audio
-    // whose wall time falls in it.
-    let vsamples = samples(&video, vscale, |f| f.ftype == FType::Key, 3000);
-    let ascale = ainfo.as_ref().map_or(1, |a| a.timebase_num.max(1) as i64);
-    let asamples = samples(&audio, ascale, |_| true, adts::FRAME_SAMPLES);
-    let a_base0 = audio.first().map_or(0, |f| {
-        let tb = ainfo.as_ref().unwrap().timebase_den as i64;
-        ((f.t_key - origin_t) * tb / NS).max(0) as u64
-    });
-    let v0 = video[0].dts * vscale;
-    let mut cuts: Vec<usize> = (0..video.len()).filter(|&i| i == 0 || video[i].ftype == FType::Key).collect();
-    cuts.push(video.len());
-    let (mut ai, mut a_dts) = (0usize, a_base0);
-    for (seq, w) in cuts.windows(2).enumerate() {
-        let (s, e) = (w[0], w[1]);
-        let frag_end_t = video.get(e).map_or(i64::MAX, |f| f.t_key);
-        let vdata: Vec<u8> = video[s..e].iter().flat_map(|f| f.data.iter().copied()).collect();
-        let a_start = ai;
-        while ai < audio.len() && audio[ai].t_key < frag_end_t {
-            ai += 1;
-        }
-        let adata: Vec<u8> = audio[a_start..ai].iter().flat_map(|f| f.data.iter().copied()).collect();
-        let mut runs = vec![TrackRun {
-            track_id: 1,
-            base_dts: (video[s].dts * vscale - v0) as u64,
-            samples: &vsamples[s..e],
-            data: &vdata,
-        }];
-        if ai > a_start {
-            runs.push(TrackRun { track_id: 2, base_dts: a_dts, samples: &asamples[a_start..ai], data: &adata });
-            a_dts += asamples[a_start..ai].iter().map(|s| s.duration as u64).sum::<u64>();
-        }
-        out.extend_from_slice(&mp4::fragment(seq as u32 + 1, &runs));
-    }
-    std::fs::write(a.out, &out).with_context(|| format!("writing {}", a.out.display()))?;
-    let secs = (video.last().unwrap().t_key - origin_t) as f64 / NS as f64;
     println!(
         "wrote {}: {} video frames ({:.2} s from {}, epoch {}), {} audio frames, {} fragments",
         a.out.display(),
-        video.len(),
-        secs,
-        timefmt::format(origin_t),
-        span.epoch,
-        audio.len(),
-        cuts.len() - 1
+        i.video_frames,
+        (i.t_last - i.t_start) as f64 / NS as f64,
+        timefmt::format(i.t_start),
+        i.epoch,
+        i.audio_frames,
+        i.fragments
     );
-    if origin_t < t {
+    if i.audio_dropped > 0 {
+        println!("  {} audio frames dropped to stay in sync", i.audio_dropped);
+    }
+    if i.t_start < t {
         println!(
             "  starts {:.2} s before the requested time, at the preceding random-access point",
-            (t - origin_t) as f64 / NS as f64
+            (t - i.t_start) as f64 / NS as f64
         );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// view: the by-time tree without FUSE
+// ---------------------------------------------------------------------------
+
+pub struct ViewArgs<'a> {
+    pub target: &'a Path,
+    pub path: &'a str,
+    pub long: bool,
+    pub out: Option<&'a Path>,
+    pub cfg: ViewConfig,
+}
+
+pub fn view(a: ViewArgs) -> Result<()> {
+    let dev = FileDev::open(a.target, false).with_context(|| format!("opening {}", a.target.display()))?;
+    let vol = Volume::open(dev)?;
+    let v = View::new(&vol, a.cfg);
+    let node = v.resolve(a.path)?.with_context(|| format!("no such path: {}", a.path))?;
+    if let Node::File(k) = node {
+        let clip = v.clip(k)?;
+        let out = a.out.context("a file: pass -o OUT to write it")?;
+        let f = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
+        clip.write_to(v.logs(), std::io::BufWriter::new(f))?;
+        let i = &clip.info;
+        println!(
+            "wrote {}: {} bytes, {} video frames from {}, {} audio frames",
+            out.display(),
+            clip.size(),
+            i.video_frames,
+            timefmt::format(i.t_start),
+            i.audio_frames
+        );
+        return Ok(());
+    }
+    for (name, n) in v.list(node)? {
+        if a.long {
+            match v.attr(n) {
+                Ok(at) if at.dir => println!("{:>12}  {name}/", "-"),
+                Ok(at) => println!("{:>12}  {name}", at.size),
+                Err(e) => println!("{:>12}  {name}  ({e})", "?"),
+            }
+        } else {
+            println!("{name}{}", if matches!(n, Node::File(_)) { "" } else { "/" });
+        }
     }
     Ok(())
 }

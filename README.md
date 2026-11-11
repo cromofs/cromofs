@@ -5,7 +5,7 @@ A log-structured filesystem for continuous video recording (CVR) on microSD and 
 - Design and on-disk format: [`DESIGN.md`](DESIGN.md)
 - Project site: [`site/index.html`](site/index.html)
 
-**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and fragmented-MP4 export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. Next is M3: a read-only FUSE view with on-the-fly fMP4.
+**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and fragmented-MP4 export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. M3 (a by-time tree of fMP4 files synthesized on demand, served by `vffs view` or a read-only FUSE mount) is done; next is M4: raw-device I/O on Linux, health monitoring, the C API and a recorder daemon.
 
 ## Build
 
@@ -14,6 +14,7 @@ cargo build --release
 cargo test                                   # includes 100 crash-injection seeds
 VFFS_SEEDS=5000 cargo test --release -p vffs --test crash   # more seeds
 scripts/e2e-media.sh                         # ffmpeg round trip (needs ffmpeg with x264/x265)
+cargo build --release -p vffs-cli --features fuse   # adds `vffs mount` (Linux: fusermount3; macOS: macFUSE)
 ```
 
 ## Usage
@@ -32,6 +33,11 @@ vffs ingest vol.img --video v.h264 --audio a.aac [--fps 30] [--start 2026-11-10T
 vffs ls vol.img                                        # streams, clock epochs, time ranges
 vffs export vol.img --at 2026-11-10T12:00:10Z --duration 30 -o clip.mp4
 vffs export vol.img --at end-60 -o last-minute.mp4     # also: start, start+S; --epoch N
+
+# The by-time tree: one fMP4 per minute, /<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4 (UTC)
+vffs view vol.img /main/2026-11-10/12                  # list (-l: sizes)
+vffs view vol.img /main/2026-11-10/12/12-00-00.mp4 -o clip.mp4
+vffs mount vol.img /mnt/vffs                           # same tree via FUSE (--features fuse); umount to stop
 ```
 
 Options: `--seg-size` (match the card's allocation unit, default 4M), `--log NAME:WEIGHT` (repeatable; default `sub:41 main:59`), `--discard`.

@@ -36,13 +36,18 @@ pub struct Sample {
     pub cts_offset: i32,
 }
 
-/// One track's samples within a fragment. `data` is the concatenated sample data.
+/// One track's samples within a fragment.
 pub struct TrackRun<'a> {
     pub track_id: u32,
     /// Decode time of the first sample, in the track's timescale.
     pub base_dts: u64,
     pub samples: &'a [Sample],
-    pub data: &'a [u8],
+}
+
+impl TrackRun<'_> {
+    pub fn data_len(&self) -> usize {
+        self.samples.iter().map(|s| s.size as usize).sum()
+    }
 }
 
 const MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
@@ -98,8 +103,10 @@ impl W {
     }
 }
 
-/// `ftyp` + `moov` for the given tracks (durations unknown: fragmented).
-pub fn init_segment(tracks: &[Track]) -> Vec<u8> {
+/// `ftyp` + `moov` for the given tracks. `duration_ms`, if known, goes in
+/// `mvhd` and `mehd` so players can show a timeline before reading fragments.
+pub fn init_segment(tracks: &[Track], duration_ms: Option<u64>) -> Vec<u8> {
+    let dur = duration_ms.unwrap_or(0).min(u32::MAX as u64) as u32;
     let mut w = W(Vec::new());
     w.bx(b"ftyp", |w| {
         w.bytes(b"isom").u32(0x200);
@@ -109,13 +116,18 @@ pub fn init_segment(tracks: &[Track]) -> Vec<u8> {
     });
     w.bx(b"moov", |w| {
         w.full(b"mvhd", 0, 0, |w| {
-            w.u32(0).u32(0).u32(1000).u32(0).u32(0x0001_0000).u16(0x0100).zeros(10).matrix().zeros(24);
+            w.u32(0).u32(0).u32(1000).u32(dur).u32(0x0001_0000).u16(0x0100).zeros(10).matrix().zeros(24);
             w.u32(tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1);
         });
         for t in tracks {
             trak(w, t);
         }
         w.bx(b"mvex", |w| {
+            if dur > 0 {
+                w.full(b"mehd", 0, 0, |w| {
+                    w.u32(dur);
+                });
+            }
             for t in tracks {
                 w.full(b"trex", 0, 0, |w| {
                     w.u32(t.id).u32(1).u32(0).u32(0).u32(0);
@@ -221,8 +233,35 @@ fn esds(w: &mut W, asc: &[u8]) {
     w.u8(0x06).u8(1).u8(0x02);
 }
 
-/// One fragment: `moof` (with one `traf` per run) and the `mdat` holding all runs' data.
-pub fn fragment(seq: u32, runs: &[TrackRun]) -> Vec<u8> {
+/// One `sidx` reference: a fragment (`moof` + `mdat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidxRef {
+    /// Bytes from this fragment's `moof` to the next one's.
+    pub size: u32,
+    /// Duration in the sidx timescale.
+    pub duration: u32,
+    /// The fragment starts with a sync sample.
+    pub sap: bool,
+}
+
+/// Segment index (ISO 14496-12 §8.16.3) over fragments that immediately
+/// follow it, for `track_id`'s timeline. Lets players seek without reading
+/// every `moof`.
+pub fn sidx(track_id: u32, timescale: u32, earliest_pts: u64, refs: &[SidxRef]) -> Vec<u8> {
+    let mut w = W(Vec::new());
+    w.full(b"sidx", 1, 0, |w| {
+        w.u32(track_id).u32(timescale).u64(earliest_pts).u64(0).u16(0).u16(refs.len() as u16);
+        for r in refs {
+            w.u32(r.size & 0x7FFF_FFFF).u32(r.duration);
+            w.u32(if r.sap { 0x9000_0000 } else { 0 });
+        }
+    });
+    w.0
+}
+
+/// A fragment's `moof` (one `traf` per run) and its `mdat` box header. The
+/// `mdat` payload that follows is the runs' sample data, in run order.
+pub fn fragment_header(seq: u32, runs: &[TrackRun]) -> Vec<u8> {
     let mut w = W(Vec::new());
     let mut offset_fields = Vec::new();
     w.bx(b"moof", |w| {
@@ -253,14 +292,21 @@ pub fn fragment(seq: u32, runs: &[TrackRun]) -> Vec<u8> {
     let mut off = w.0.len() + 8;
     for (r, &f) in runs.iter().zip(&offset_fields) {
         w.0[f..f + 4].copy_from_slice(&(off as u32).to_be_bytes());
-        off += r.data.len();
+        off += r.data_len();
     }
-    w.bx(b"mdat", |w| {
-        for r in runs {
-            w.bytes(r.data);
-        }
-    });
+    let mdat = 8 + runs.iter().map(|r| r.data_len()).sum::<usize>();
+    w.u32(mdat as u32).bytes(b"mdat");
     w.0
+}
+
+/// A whole fragment; `data[i]` is run `i`'s concatenated sample data.
+pub fn fragment(seq: u32, runs: &[TrackRun], data: &[&[u8]]) -> Vec<u8> {
+    let mut out = fragment_header(seq, runs);
+    for (r, d) in runs.iter().zip(data) {
+        assert_eq!(r.data_len(), d.len(), "run data length");
+        out.extend_from_slice(d);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -286,10 +332,8 @@ mod tests {
         let a = [Sample { duration: 1024, size: 2, sync: true, cts_offset: 0 }];
         let f = fragment(
             1,
-            &[
-                TrackRun { track_id: 1, base_dts: 0, samples: &s, data: &[1, 2, 3] },
-                TrackRun { track_id: 2, base_dts: 0, samples: &a, data: &[4, 5] },
-            ],
+            &[TrackRun { track_id: 1, base_dts: 0, samples: &s }, TrackRun { track_id: 2, base_dts: 0, samples: &a }],
+            &[&[1, 2, 3], &[4, 5]],
         );
         let bx = boxes(&f);
         assert_eq!(bx.iter().map(|b| &b.0).collect::<Vec<_>>(), [b"moof", b"mdat"]);
@@ -304,8 +348,20 @@ mod tests {
             timescale: 90000,
             kind: TrackKind::Video { codec: Codec::H264, width: 640, height: 360, config: vec![1, 2, 3] },
         };
-        let i = init_segment(&[t]);
+        let i = init_segment(&[t], Some(1234));
         let bx = boxes(&i);
         assert_eq!(bx.iter().map(|b| &b.0).collect::<Vec<_>>(), [b"ftyp", b"moov"]);
+        assert!(i.windows(4).any(|w| w == b"mehd"));
+    }
+
+    #[test]
+    fn sidx_layout() {
+        let refs = [SidxRef { size: 100, duration: 9000, sap: true }, SidxRef { size: 50, duration: 3000, sap: false }];
+        let b = sidx(1, 90000, 0, &refs);
+        assert_eq!(boxes(&b), vec![(*b"sidx", 12 + 28 + 24)]);
+        assert_eq!(&b[38..40], &2u16.to_be_bytes());
+        assert_eq!(&b[40..44], &100u32.to_be_bytes());
+        assert_eq!(b[48] & 0x80, 0x80);
+        assert_eq!(b[60] & 0x80, 0);
     }
 }

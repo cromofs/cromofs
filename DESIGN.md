@@ -284,6 +284,8 @@ A segment is **scanned** instead of described by its header and summary when:
 
 The last rule exists because `t_first` is only a **lower bound** on the first record's time. After a crash that lost a segment's first records, the writer resumes inside that segment. A lower bound is harmless for the binary search, since the RAP walk-back corrects it, but span start times must be exact.
 
+**Refresh** (`LogReader::refresh`) catches up with a running writer without a rebuild: find the head (O(log n) probes), drop entries the ring reclaimed (rescanning the new first entry, which now starts a span), re-index trailing entries that have no summary yet (they may still grow), and probe new segments up to the head. The result equals a fresh build (tested after random write bursts, across laps and epochs). Readers sharing a segment cache evict re-indexed segments.
+
 ## 8. Time
 
 Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be set badly. Plain clamping is unsafe, because a single jump to 2099 would pin all later footage there.
@@ -342,6 +344,23 @@ Readers re-validate `seg_seq` after every read. A mismatch means the segment was
 
 The oldest segment may start with fragments or mid-GOP frames whose keyframe has been reclaimed. Playback starts at its first complete RAP.
 
+### Playback view (`vffs-view`, `vffs-fuse`; M3)
+
+A read-only tree of fragmented MP4 files, one per fixed wall-clock window (default 60 s, UTC):
+
+```
+/<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4        latest clock epoch covering the window
+/<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>-e<N>.mp4   earlier epochs (§8)
+```
+
+- **A file for window `[t, t + W)`** holds every frame of the log's video stream with `t_key` in the window, preceded by the decoder lead-in from that first frame's RAP: the nearest RAP at or before it in log order (`KEY`, or `KEY` + `SEEK_P` with the `KEY` one tick earlier). Consecutive files thus overlap by less than one RAP interval (~1 s with `SEEK_P`, else a GOP) and leave no gaps. The lead-in may come from an earlier epoch (a GOP continuing across a clock step) or from before a short stall; after a recording gap, the first frame is the resume keyframe, so nothing from before the gap appears.
+- **Audio** (optional; default: the first AAC stream, trying the video's own log first) covers the same wall-clock range from its own log.
+- **Listing** uses only the index: windows come from each segment's time range. A segment longer than a window may hide a recording gap (a recorder that stops and resumes keeps writing the same segment), so its windows are confirmed from the summary's RAP times, and the segment is scanned only if some remain unconfirmed. Gaps get no files, at the cost of about one segment read per gap.
+- **File layout**: `ftyp`, `moov` (duration in `mvhd`/`mehd`), `sidx` (one reference per fragment, so players can seek without reading every `moof`), then one fragment per keyframe-delimited run of video with the audio whose wall time falls in it. Building a file's layout reads its window once and keeps only box bytes and `(log position, length)` per frame. Any byte range is then synthesized on demand through a small LRU of segments, so serving a file costs about one segment of memory, not the file. A file's size, which `stat` needs, needs its layout; layouts are cached, and `ls -l` of an hour reads that hour once.
+- **Timing**: the video timeline is the stream's own dts, so variable frame rate and dropped frames come out right (a sample lasts until the next one). Audio is placed on that timeline by wall time, re-anchored at every fragment's first video frame. Frames are laid end to end while within one frame duration `d` of their target; a frame more than `d` late opens a gap (the previous frame lasts longer), and one more than `d` early is dropped. So audio never overlaps, every kept frame plays within `d` of its wall time, capture jitter is absorbed, and clock drift between audio and video costs one dropped frame or a short gap per `d` of drift.
+- **Live data**: the view refreshes the index at most every few seconds (on lookups and directory reads). A file whose window is still being recorded is re-laid out after a refresh; files whose start the ring reclaimed disappear. A read of data reclaimed since the layout was built fails (`EIO`) rather than return other data.
+- **Mount**: `vffs mount` (cargo feature `fuse`) via `fuser`: pure-Rust mount on Linux (needs `fusermount3`); on macOS, macFUSE. `fuser` 0.18 mounts through libfuse's `fuse_mount_compat25`, which macFUSE 5 stubs out (returns −1 with errno 0), so on macOS `vffs-fuse` calls `fuse_mount` itself and serves the descriptor with `Session::from_fd`. Unmount with `umount` (macOS) or `fusermount3 -u` (Linux). `vffs view` serves the same tree without FUSE (list a directory, or write a file).
+
 ## 10. Health and failure handling
 
 - **Micron CMD56** (`arg 0x110005FB`, Linux `MMC_IOC_CMD`): read the 512-byte block, check the header `"MEBU"`, then byte 8 = QLC % used and byte 9 = SLC % used. Poll hourly. This is a vendor-specific plugin; other vendors can be added.
@@ -365,8 +384,9 @@ crates/
   vffs          BlockDev trait, Volume, LogWriter, CommitCoordinator, mount/recovery, index, readers;
                 `vffs::sim` (feature `sim`): SimDev, in-memory device with a crash/fault model
   vffs-media    H.264/H.265 Annex B + AAC ADTS parsing, avcC/hvcC, fragmented MP4 writer; no I/O
-  vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export (fMP4); verify (fsck) later
-  vffs-fuse     read-only FUSE view with fMP4 synthesis (Linux; macFUSE optional)
+  vffs-view     clips (fMP4 laid out once, bytes synthesized on demand), by-time tree, audio placement
+  vffs-fuse     read-only FUSE mount of the tree (Linux: pure Rust; macOS: macFUSE); not a default member
+  vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export, view; mount (feature `fuse`); verify (fsck) later
   vffs-capi     C API via cbindgen
   vffs-health   CMD56 (Linux)
 ```
@@ -415,7 +435,7 @@ Optional fault modes:
 | M0 ✅ | Workspace, `vffs-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (fMP4) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
-| M3 | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works |
+| M3 ✅ | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works (`scripts/e2e-media.sh` on macOS/macFUSE: mounted files identical to `vffs view`, bit-exact frames and audio, frame-accurate seek; tree also checked on the test card through `vffs view`). Not yet: interactive VLC, a Linux mount, the card through the mount |
 | M4 | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics |
 | Later | More codecs in `vffs-media`, `ingest` and the fMP4 writer: Opus audio (`Opus` sample entry + `dOps`, 48 kHz timebase, pre-skip from OpusHead) and VP8/VP9/AV1/AV2 video (`vp08`/`vp09` + `vpcC`, `av01` + `av1C`; AV2 fourcc and config box once its MP4 binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and plays from the export |
 
@@ -423,10 +443,10 @@ Optional fault modes:
 
 - **AU size of the test card**: `mkfs` default 4 MiB until measured, by reading `preferred_erase_size` on Linux or by timing.
 - **SD cache on target kernels**: does the kernel enable it, and do flushes reach the card? Verify with a trace or the power-cut rig.
-- **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`; export takes each video sample's duration from the next frame's dts, so a dropped frame becomes one longer sample. Gaps to close later:
+- **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`; clips take video timing from dts and place audio by wall time (§9, Playback view; unit-tested for ±300 ppm drift, ±8 ms jitter and dropped frames). Still open:
   - `ingest` invents timestamps from `--fps` (Annex B has none). Take real ones instead: from the recorder daemon (M4), or from a container or an ffprobe timestamp list.
-  - export lays audio out back to back from its first frame, so dropped audio frames, or audio and video clocks drifting apart, desync a long export. Fix: set each fragment's audio `tfdt` from the audio pts (or from `t_key` mapped onto the export timeline), and start a new fragment when a stream has a gap.
-  - test: a synthetic stream with jitter, drift (±200 ppm), dropped frames and VFR, checking seek results and A/V offset across the export.
+  - an end-to-end test with real VFR / drifting media (needs timestamped ingest).
+- **FUSE mount**: tested on macOS (macFUSE 5.5, kernel backend) with an image. Still to check: a Linux mount (pure-Rust `fuser`), the card through the mount, kernel read sizes and readahead, and players or file managers that `stat` whole directories (each `stat` lays out a file).
 - **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). A recorder daemon gets real pts/dts from the encoder, and the format supports reordering (`dts_delta`).
 - **Index build time** on large cards (§7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.

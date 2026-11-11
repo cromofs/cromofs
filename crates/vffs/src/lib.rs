@@ -11,8 +11,8 @@ pub mod volume;
 pub mod writer;
 
 pub use dev::{BlockDev, FileDev};
-pub use index::{Dir, EpochSpan, LogIndex, LogReader, Rap, RapIter, SegEntry};
-pub use reader::{FrameIter, LogContents, LogFrame, Pos, live_segments, read_log};
+pub use index::{Dir, EpochSpan, LogIndex, LogReader, Rap, RapIter, SegEntry, TimeRange};
+pub use reader::{FrameIter, LogContents, LogFrame, Pos, SegCache, live_segments, read_log};
 pub use recover::{Head, find_head};
 pub use vffs_format as format;
 pub use volume::{

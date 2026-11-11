@@ -4,6 +4,9 @@
 //! complete frames. [`read_log`] is a whole-log read built on it, used for
 //! verification and tooling; the time-indexed reader lives in `index`.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 use vffs_format::{BLOCK_SIZE, FType, REC_HDR_SIZE, SegHeader, rflags};
 
 use crate::dev::BlockDev;
@@ -122,6 +125,68 @@ pub(crate) fn tag_epochs(hdr: &SegHeader, records: &[ScannedRecord]) -> Vec<u32>
         .collect()
 }
 
+/// (log, idx, seq)
+type SegKey = (u16, u32, u64);
+
+/// A small LRU of loaded segments, shared by readers that revisit the same
+/// segments (e.g. a FUSE view serving byte ranges of a synthesized file).
+///
+/// Entries are keyed by `(log, idx, seq)`, so a reclaimed segment never
+/// serves another lap's data. A segment that is still being written (the
+/// head, or one whose summary is not yet on disk) can grow after it was
+/// cached; [`LogReader::refresh`](crate::LogReader::refresh) evicts those.
+pub struct SegCache {
+    cap: usize,
+    inner: Mutex<VecDeque<(SegKey, Arc<LoadedSeg>)>>,
+}
+
+impl SegCache {
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(SegCache { cap: cap.max(1), inner: Mutex::new(VecDeque::new()) })
+    }
+
+    pub(crate) fn get<D: BlockDev>(&self, vol: &Volume<D>, log: u16, idx: u32, seq: u64) -> Option<Arc<LoadedSeg>> {
+        let key = (log, idx, seq);
+        {
+            let mut q = self.inner.lock().unwrap();
+            if let Some(i) = q.iter().position(|(k, _)| *k == key) {
+                let e = q.remove(i).unwrap();
+                let s = e.1.clone();
+                q.push_front(e);
+                return Some(s);
+            }
+        }
+        let s = Arc::new(load_segment(vol, log, idx, seq)?);
+        let mut q = self.inner.lock().unwrap();
+        q.push_front((key, s.clone()));
+        q.truncate(self.cap);
+        Some(s)
+    }
+
+    /// Drop a segment (it may have grown since it was cached).
+    pub fn evict(&self, log: u16, idx: u32, seq: u64) {
+        self.inner.lock().unwrap().retain(|(k, _)| *k != (log, idx, seq));
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().clear();
+    }
+}
+
+/// Load through `cache` if there is one.
+pub(crate) fn load_cached<D: BlockDev>(
+    vol: &Volume<D>,
+    cache: Option<&SegCache>,
+    log: u16,
+    idx: u32,
+    seq: u64,
+) -> Option<Arc<LoadedSeg>> {
+    match cache {
+        Some(c) => c.get(vol, log, idx, seq),
+        None => load_segment(vol, log, idx, seq).map(Arc::new),
+    }
+}
+
 /// Forward iterator over complete frames of a sequence of segments.
 ///
 /// Fragments are reassembled across consecutive seqs; a continuation must be
@@ -132,7 +197,8 @@ pub struct FrameIter<'a, D: BlockDev> {
     log_id: u16,
     segs: Vec<(u32, u64)>,
     next_seg: usize,
-    cur: Option<LoadedSeg>,
+    cur: Option<Arc<LoadedSeg>>,
+    cache: Option<Arc<SegCache>>,
     rec: usize,
     first_data: bool,
     /// In-progress fragmented frame, its total length, and the seq of the
@@ -154,6 +220,7 @@ impl<'a, D: BlockDev> FrameIter<'a, D> {
             segs,
             next_seg: 0,
             cur: None,
+            cache: None,
             rec: 0,
             first_data: true,
             pending: None,
@@ -162,12 +229,24 @@ impl<'a, D: BlockDev> FrameIter<'a, D> {
         }
     }
 
+    /// A fragmented frame is in progress (its remaining pieces would be in
+    /// segments past the end of the list).
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Load segments through a shared cache.
+    pub fn with_cache(mut self, cache: Option<Arc<SegCache>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
     fn advance_seg(&mut self) -> bool {
         while self.next_seg < self.segs.len() {
             let (idx, seq) = self.segs[self.next_seg];
             let first = self.next_seg == 0;
             self.next_seg += 1;
-            match load_segment(self.vol, self.log_id, idx, seq) {
+            match load_cached(self.vol, self.cache.as_deref(), self.log_id, idx, seq) {
                 Some(s) => {
                     self.rec = if first && self.start_offset > 0 {
                         s.records.partition_point(|r| r.offset < self.start_offset)

@@ -12,11 +12,17 @@
 //! The index is a snapshot. Every read re-validates `seg_seq`, so segments
 //! reclaimed since the build read as holes rather than wrong data.
 
-use vffs_format::{FType, RapEntry, StreamInfo};
+use std::sync::Arc;
+
+use vffs_format::{FType, RapEntry, SegHeader, StreamInfo};
 
 use crate::dev::BlockDev;
-use crate::reader::{FrameIter, LogFrame, Pos, live_segments, load_segment};
-use crate::volume::{Result, Volume};
+use crate::reader::{FrameIter, LoadedSeg, LogFrame, Pos, SegCache, live_segments, load_cached, load_segment};
+use crate::recover::find_head;
+use crate::volume::{Result, SegProbe, Volume};
+
+/// `(epoch, first t_key, last t_key)` of a segment's records in one epoch.
+pub type TimeRange = (u32, i64, i64);
 
 /// One live segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +77,8 @@ pub struct LogIndex {
     pub log_id: u16,
     pub entries: Vec<SegEntry>,
     pub spans: Vec<EpochSpan>,
+    /// Per entry: (epoch, t_min, t_max) of its timed records, per epoch.
+    ranges: Vec<Vec<(u32, i64, i64)>>,
 }
 
 impl LogIndex {
@@ -78,67 +86,121 @@ impl LogIndex {
     pub fn build<D: BlockDev>(vol: &Volume<D>, log_id: u16) -> Result<Self> {
         let mut ix = LogIndex { log_id, ..Default::default() };
         for (idx, hdr) in live_segments(vol, log_id)? {
-            let seq = hdr.seg_seq;
-            let summary = vol.read_summary(log_id, idx, seq).ok().flatten();
-            // (epoch, t_min, t_max) for each epoch with timed records here.
-            let mut ranges: Vec<(u32, i64, i64)> = Vec::new();
-            // A summary describes a single-epoch segment, except that the
-            // header's `t_first` is only a lower bound: after a crash that lost
-            // the segment's first records, the writer resumes in it. Scan where
-            // exactness matters: the segment that starts an epoch span.
-            let starts_span = |e: u32| ix.spans.last().is_none_or(|s| s.epoch != e);
-            let entry = match summary {
-                Some(s) if hdr.epoch == s.epoch_last && hdr.t_first != i64::MIN && !starts_span(hdr.epoch) => {
-                    ranges.push((hdr.epoch, hdr.t_first, s.t_last));
-                    SegEntry {
-                        idx,
-                        seq,
-                        epoch: hdr.epoch,
-                        epoch_last: s.epoch_last,
-                        t_first: hdr.t_first,
-                        t_last: s.t_last,
-                        has_summary: true,
-                        summary_usable: !s.is_truncated(),
-                    }
+            ix.push(vol, idx, &hdr);
+        }
+        Ok(ix)
+    }
+
+    /// Index one segment after the existing entries.
+    fn push<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, hdr: &SegHeader) {
+        let last_epoch = self.spans.last().map(|s| s.epoch);
+        if let Some((e, r)) = index_segment(vol, self.log_id, idx, hdr, |ep| last_epoch != Some(ep)) {
+            let i = self.entries.len();
+            self.entries.push(e);
+            self.add_ranges(i, &r);
+            self.ranges.push(r);
+        }
+    }
+
+    fn add_ranges(&mut self, i: usize, ranges: &[(u32, i64, i64)]) {
+        for &(e, a, b) in ranges {
+            match self.spans.last_mut() {
+                Some(s) if s.epoch == e => {
+                    s.last = i;
+                    s.t_end = s.t_end.max(b);
                 }
-                _ => {
-                    let Some(seg) = load_segment(vol, log_id, idx, seq) else { continue };
-                    for (r, &e) in seg.records.iter().zip(&seg.epochs) {
-                        let t = r.hdr.t_key;
-                        if t == i64::MIN {
-                            continue;
-                        }
-                        match ranges.last_mut() {
-                            Some(x) if x.0 == e => x.2 = t,
-                            _ => ranges.push((e, t, t)),
-                        }
-                    }
-                    SegEntry {
-                        idx,
-                        seq,
-                        epoch: seg.epochs.first().copied().unwrap_or(hdr.epoch),
-                        epoch_last: seg.epochs.last().copied().unwrap_or(hdr.epoch),
-                        t_first: ranges.first().map_or(i64::MIN, |r| r.1),
-                        t_last: ranges.last().map_or(i64::MIN, |r| r.2),
-                        has_summary: summary.is_some(),
-                        // Summary RAPs carry no epoch; scan multi-epoch segments.
-                        summary_usable: false,
-                    }
-                }
-            };
-            let i = ix.entries.len();
-            ix.entries.push(entry);
-            for (e, a, b) in ranges {
-                match ix.spans.last_mut() {
-                    Some(s) if s.epoch == e => {
-                        s.last = i;
-                        s.t_end = s.t_end.max(b);
-                    }
-                    _ => ix.spans.push(EpochSpan { epoch: e, first: i, last: i, t_start: a, t_end: b }),
+                _ => self.spans.push(EpochSpan { epoch: e, first: i, last: i, t_start: a, t_end: b }),
+            }
+        }
+    }
+
+    fn rebuild_spans(&mut self) {
+        self.spans.clear();
+        let ranges = std::mem::take(&mut self.ranges);
+        for (i, r) in ranges.iter().enumerate() {
+            self.add_ranges(i, r);
+        }
+        self.ranges = ranges;
+    }
+
+    /// Bring the index up to date, re-reading only what changed: segments
+    /// written after the indexed ones, trailing entries without a summary
+    /// (they may still grow), and the reclaimed ring tail. The result equals
+    /// a fresh [`build`](Self::build). Returns the `(idx, seq)` of entries
+    /// dropped or re-indexed (callers evict them from caches).
+    pub fn refresh<D: BlockDev>(&mut self, vol: &Volume<D>) -> Result<Vec<(u32, u64)>> {
+        let n = vol.log(self.log_id)?.nsegs;
+        let all = |ix: &Self| ix.entries.iter().map(|e| (e.idx, e.seq)).collect::<Vec<_>>();
+        let head = find_head(vol, self.log_id)?;
+        let fresh = |ix: &mut Self| -> Result<Vec<(u32, u64)>> {
+            let old = all(ix);
+            *ix = Self::build(vol, ix.log_id)?;
+            Ok(old)
+        };
+        let Some(head) = head else { return fresh(self) };
+        let head_seq = head.hdr.seg_seq;
+        let oldest = head_seq.saturating_sub(n as u64 - 1);
+        if self.entries.last().is_none_or(|e| e.seq > head_seq || e.seq < oldest) {
+            return fresh(self);
+        }
+        let mut changed = Vec::new();
+        // Ring tail: entries reclaimed since the last refresh.
+        let k = self.entries.partition_point(|e| e.seq < oldest);
+        changed.extend(self.entries.drain(..k).map(|e| (e.idx, e.seq)));
+        self.ranges.drain(..k);
+        // The new first entry starts a span: it must be scanned (exact t_first).
+        if k > 0 {
+            while let Some(e) = self.entries.first().copied() {
+                let h = match vol.probe(self.log_id, e.idx)? {
+                    SegProbe::Cur(h) if h.seg_seq == e.seq => Some(h),
+                    _ => None,
+                };
+                self.entries.remove(0);
+                self.ranges.remove(0);
+                changed.push((e.idx, e.seq));
+                if let Some((ne, r)) = h.and_then(|h| index_segment(vol, self.log_id, e.idx, &h, |_| true)) {
+                    self.entries.insert(0, ne);
+                    self.ranges.insert(0, r);
+                    break;
                 }
             }
         }
-        Ok(ix)
+        // Trailing entries without a summary may have grown.
+        while self.entries.last().is_some_and(|e| !e.has_summary) {
+            let e = self.entries.pop().unwrap();
+            self.ranges.pop();
+            changed.push((e.idx, e.seq));
+        }
+        let Some(&last) = self.entries.last() else {
+            changed.extend(fresh(self)?);
+            return Ok(changed);
+        };
+        self.rebuild_spans();
+        // New segments, in ring order up to the head (as `live_segments`).
+        let mut last_seq = last.seq;
+        let mut j = last.idx;
+        while j != head.idx {
+            j = (j + 1) % n;
+            if let SegProbe::Cur(h) = vol.probe(self.log_id, j)? {
+                if h.seg_seq > last_seq && h.seg_seq <= head_seq {
+                    last_seq = h.seg_seq;
+                    self.push(vol, j, &h);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Time covered by each live segment, per clock epoch, in log order:
+    /// `(epoch, first t_key, last t_key)`. Finer than [`spans`](Self::spans):
+    /// a gap in recording (the recorder was off) shows up as a gap here.
+    pub fn time_ranges(&self) -> impl Iterator<Item = (u32, i64, i64)> + '_ {
+        self.ranges.iter().flatten().copied()
+    }
+
+    /// [`time_ranges`](Self::time_ranges) of entry `i` alone.
+    pub fn entry_ranges(&self, i: usize) -> &[(u32, i64, i64)] {
+        &self.ranges[i]
     }
 
     /// Index entry holding `seq`, or where it would be.
@@ -160,15 +222,85 @@ impl LogIndex {
     }
 }
 
+/// Index entry and per-epoch time ranges for one segment, from its header
+/// and summary, or by scanning it. `starts_span(epoch)` says whether a
+/// segment starting in `epoch` would start a new epoch span.
+fn index_segment<D: BlockDev>(
+    vol: &Volume<D>,
+    log_id: u16,
+    idx: u32,
+    hdr: &SegHeader,
+    starts_span: impl Fn(u32) -> bool,
+) -> Option<(SegEntry, Vec<TimeRange>)> {
+    let seq = hdr.seg_seq;
+    let summary = vol.read_summary(log_id, idx, seq).ok().flatten();
+    // (epoch, t_min, t_max) for each epoch with timed records here.
+    let mut ranges: Vec<(u32, i64, i64)> = Vec::new();
+    // A summary describes a single-epoch segment, except that the header's
+    // `t_first` is only a lower bound: after a crash that lost the segment's
+    // first records, the writer resumes in it. Scan where exactness matters:
+    // the segment that starts an epoch span.
+    let entry = match summary {
+        Some(s) if hdr.epoch == s.epoch_last && hdr.t_first != i64::MIN && !starts_span(hdr.epoch) => {
+            ranges.push((hdr.epoch, hdr.t_first, s.t_last));
+            SegEntry {
+                idx,
+                seq,
+                epoch: hdr.epoch,
+                epoch_last: s.epoch_last,
+                t_first: hdr.t_first,
+                t_last: s.t_last,
+                has_summary: true,
+                summary_usable: !s.is_truncated(),
+            }
+        }
+        _ => {
+            let seg = load_segment(vol, log_id, idx, seq)?;
+            for (r, &e) in seg.records.iter().zip(&seg.epochs) {
+                let t = r.hdr.t_key;
+                if t == i64::MIN {
+                    continue;
+                }
+                match ranges.last_mut() {
+                    Some(x) if x.0 == e => x.2 = t,
+                    _ => ranges.push((e, t, t)),
+                }
+            }
+            SegEntry {
+                idx,
+                seq,
+                epoch: seg.epochs.first().copied().unwrap_or(hdr.epoch),
+                epoch_last: seg.epochs.last().copied().unwrap_or(hdr.epoch),
+                t_first: ranges.first().map_or(i64::MIN, |r| r.1),
+                t_last: ranges.last().map_or(i64::MIN, |r| r.2),
+                has_summary: summary.is_some(),
+                // Summary RAPs carry no epoch; scan multi-epoch segments.
+                summary_usable: false,
+            }
+        }
+    };
+    Some((entry, ranges))
+}
+
 /// Time-indexed reader for one log.
 pub struct LogReader<'a, D: BlockDev> {
     vol: &'a Volume<D>,
     index: LogIndex,
+    cache: Option<Arc<SegCache>>,
 }
 
 impl<'a, D: BlockDev> LogReader<'a, D> {
     pub fn open(vol: &'a Volume<D>, log_id: u16) -> Result<Self> {
-        Ok(LogReader { vol, index: LogIndex::build(vol, log_id)? })
+        Ok(LogReader { vol, index: LogIndex::build(vol, log_id)?, cache: None })
+    }
+
+    /// Read segments through a shared cache (several readers may share one).
+    pub fn set_cache(&mut self, cache: Option<Arc<SegCache>>) {
+        self.cache = cache;
+    }
+
+    fn load(&self, e: &SegEntry) -> Option<Arc<LoadedSeg>> {
+        load_cached(self.vol, self.cache.as_deref(), self.index.log_id, e.idx, e.seq)
     }
 
     pub fn index(&self) -> &LogIndex {
@@ -179,10 +311,37 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
         self.vol
     }
 
-    /// Re-read the index (e.g. after the writer has advanced).
-    pub fn refresh(&mut self) -> Result<()> {
-        self.index = LogIndex::build(self.vol, self.index.log_id)?;
-        Ok(())
+    /// Catch up with the writer (incrementally, see [`LogIndex::refresh`]).
+    /// Returns whether the index changed.
+    pub fn refresh(&mut self) -> Result<bool> {
+        let before =
+            (self.index.entries.first().copied(), self.index.entries.last().copied(), self.index.entries.len());
+        let changed = self.index.refresh(self.vol)?;
+        if let Some(c) = &self.cache {
+            for &(idx, seq) in &changed {
+                c.evict(self.index.log_id, idx, seq);
+            }
+        }
+        let after = (self.index.entries.first().copied(), self.index.entries.last().copied(), self.index.entries.len());
+        Ok(before != after)
+    }
+
+    /// RAPs whose first fragment is in index entry `i`, in log order (all
+    /// streams). From the summary when usable (one 4 KiB read), else a scan.
+    pub fn entry_raps(&self, i: usize) -> Vec<Rap> {
+        self.seg_raps(i)
+    }
+
+    /// `(stream, epoch, t_key)` of every frame starting in entry `i` (reads
+    /// the segment). For finding recording gaps inside one segment.
+    pub fn entry_times(&self, i: usize) -> Vec<(u8, u32, i64)> {
+        let Some(seg) = self.load(&self.index.entries[i]) else { return Vec::new() };
+        seg.records
+            .iter()
+            .zip(&seg.epochs)
+            .filter(|(r, _)| r.hdr.is_start() && !matches!(r.hdr.ftype, FType::Pad | FType::Info))
+            .map(|(r, &e)| (r.hdr.stream_id, e, r.hdr.t_key))
+            .collect()
     }
 
     /// RAPs whose first fragment is in index entry `i`, in log order.
@@ -202,7 +361,7 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
                 return s.raps.iter().map(|r| mk(r, e.epoch)).collect();
             }
         }
-        let Some(seg) = load_segment(self.vol, log, e.idx, e.seq) else { return Vec::new() };
+        let Some(seg) = self.load(e) else { return Vec::new() };
         seg.records
             .iter()
             .zip(&seg.epochs)
@@ -281,22 +440,21 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
             Ok(i) => (i, pos.offset),
             Err(i) => (i, 0),
         };
-        FrameIter::new(self.vol, self.index.log_id, self.index.segs_from(i), off)
+        FrameIter::new(self.vol, self.index.log_id, self.index.segs_from(i), off).with_cache(self.cache.clone())
     }
 
     /// Frames from the start of the segment where `t` falls in `span`, in
     /// log order. Callers skip frames with `t_key < t` (audio, data streams).
     pub fn frames_at_time(&self, span: &EpochSpan, t: i64) -> FrameIter<'a, D> {
         let i = self.index.seek_entry(span, t);
-        FrameIter::new(self.vol, self.index.log_id, self.index.segs_from(i), 0)
+        FrameIter::new(self.vol, self.index.log_id, self.index.segs_from(i), 0).with_cache(self.cache.clone())
     }
 
     /// Stream configs in effect at `pos`: from the INFO records before it in
     /// its segment (every segment starts with INFO for all known streams).
     pub fn streams_at(&self, pos: Pos) -> Vec<(u8, StreamInfo)> {
         let Ok(i) = self.index.entry_for(pos.seg_seq) else { return Vec::new() };
-        let e = self.index.entries[i];
-        let Some(seg) = load_segment(self.vol, self.index.log_id, e.idx, e.seq) else { return Vec::new() };
+        let Some(seg) = self.load(&self.index.entries[i]) else { return Vec::new() };
         let mut out: Vec<(u8, StreamInfo)> = Vec::new();
         for r in seg.records.iter().take_while(|r| r.offset <= pos.offset) {
             if r.hdr.ftype == FType::Info && !r.hdr.is_fragment() {
@@ -322,7 +480,21 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
 
     /// The frame starting at `pos`, if complete and readable.
     pub fn frame_at(&self, pos: Pos) -> Option<LogFrame> {
-        self.frames_from(pos).next().filter(|f| f.pos() == pos)
+        let i = self.index.entry_for(pos.seg_seq).ok()?;
+        let entries = &self.index.entries;
+        // Few frames span more than a segment boundary: look at a couple of
+        // segments first, more only while a fragmented frame is incomplete.
+        let mut n = 2;
+        loop {
+            let end = (i + n).min(entries.len());
+            let segs = entries[i..end].iter().map(|e| (e.idx, e.seq)).collect();
+            let mut it = FrameIter::new(self.vol, self.index.log_id, segs, pos.offset).with_cache(self.cache.clone());
+            let f = it.next();
+            if f.is_some() || !it.pending() || end == entries.len() {
+                return f.filter(|f| f.pos() == pos);
+            }
+            n *= 4;
+        }
     }
 
     /// The units needed to start decoding at `rap`: `[KEY]` or `[KEY, SEEK_P]`.
