@@ -5,7 +5,7 @@ use std::io;
 
 use vffs_format::{
     BLOCK_SIZE, DATA_OFF, FormatError, LogDesc, MAX_SEG_SIZE, MIN_SEG_SIZE, REC_HDR_SIZE, RecordHeader, SegHeader,
-    Summary, Superblock, summary_off,
+    Summary, Superblock, hdr_crc_of, summary_off,
 };
 
 use crate::dev::BlockDev;
@@ -20,6 +20,12 @@ pub enum Error {
     NoSuperblock,
     #[error("{0}")]
     Geometry(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("device is write-protected (card end of life?); volume is read-only")]
+    WriteProtected,
+    #[error("device failed: {0}")]
+    DeviceFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -270,12 +276,16 @@ pub enum ScanStop {
     Overflow,
     /// Payload CRC mismatch (torn or corrupt).
     BadPayload,
+    /// `prev_crc` doesn't match the previous record: stale data from before a crash.
+    ChainMismatch,
 }
 
 #[derive(Debug, Clone)]
 pub struct ScannedRecord {
     pub offset: u32,
     pub hdr: RecordHeader,
+    /// This record's header CRC (the next record's `prev_crc`).
+    pub hdr_crc: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -292,7 +302,9 @@ pub fn scan_segment(seg: &[u8], seg_seq: u64) -> SegmentScan {
     let seg_size = seg.len() as u32;
     let data_end = summary_off(seg_size);
     let mut off = DATA_OFF;
-    let mut records = Vec::new();
+    let mut records: Vec<ScannedRecord> = Vec::new();
+    // The first record chains to the segment header's CRC.
+    let mut prev_crc = hdr_crc_of(&seg[..BLOCK_SIZE]);
     let stop = loop {
         if data_end - off < REC_HDR_SIZE as u32 {
             break ScanStop::Full;
@@ -308,6 +320,9 @@ pub fn scan_segment(seg: &[u8], seg_seq: u64) -> SegmentScan {
         if hdr.rec_idx as usize != records.len() {
             break ScanStop::IdxMismatch;
         }
+        if hdr.prev_crc != prev_crc {
+            break ScanStop::ChainMismatch;
+        }
         let size = hdr.size_on_disk();
         if off as u64 + size > data_end as u64 {
             break ScanStop::Overflow;
@@ -316,7 +331,9 @@ pub fn scan_segment(seg: &[u8], seg_seq: u64) -> SegmentScan {
         if !hdr.verify_payload(&seg[p..p + hdr.len as usize]) {
             break ScanStop::BadPayload;
         }
-        records.push(ScannedRecord { offset: off, hdr });
+        let hdr_crc = hdr_crc_of(&seg[o..o + REC_HDR_SIZE]);
+        records.push(ScannedRecord { offset: off, hdr, hdr_crc });
+        prev_crc = hdr_crc;
         off += size as u32;
     };
     SegmentScan { records, end: off, stop }

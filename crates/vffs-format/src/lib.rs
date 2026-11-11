@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use zerocopy::little_endian::{I64, U16, U32, U64};
+use zerocopy::little_endian::{I32, I64, U16, U32, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 // ---------------------------------------------------------------------------
@@ -484,7 +484,8 @@ struct RecordHeaderRaw {
     ftype: u8,
     flags: U16,
     pts: I64,
-    dts: I64,
+    dts_delta: I32,
+    prev_crc: U32,
     t_key: I64,
     payload_crc: U32,
     total_len: U32,
@@ -504,7 +505,12 @@ pub struct RecordHeader {
     pub ftype: FType,
     pub flags: u16,
     pub pts: i64,
+    /// Stored on disk as `pts - dts` in 32 bits.
     pub dts: i64,
+    /// `hdr_crc` of the previous record in this segment, or the segment
+    /// header's CRC for the first record. Chains records so that stale data
+    /// left behind by a crash can't masquerade as a continuation.
+    pub prev_crc: u32,
     pub t_key: i64,
     /// CRC32C of this fragment's payload (0 for PAD; not checked).
     pub payload_crc: u32,
@@ -519,6 +525,11 @@ impl RecordHeader {
 
     pub fn is_fragment(&self) -> bool {
         self.flags & rflags::FRAG_MASK != 0
+    }
+
+    /// True for a complete record or the first fragment of one.
+    pub fn is_start(&self) -> bool {
+        self.flags & (rflags::FRAG_MID | rflags::FRAG_LAST) == 0
     }
 
     fn check_fields(&self) -> Result<()> {
@@ -541,11 +552,17 @@ impl RecordHeader {
         if self.ftype == FType::Pad && (self.stream_id != PAD_STREAM || frag != 0) {
             return Err(FormatError::Invalid("pad"));
         }
+        if self.ftype != FType::Pad && self.stream_id as usize >= MAX_STREAMS {
+            return Err(FormatError::Invalid("stream_id"));
+        }
         Ok(())
     }
 
+    /// Encode; the header CRC is in bytes 4..8 of the result (see [`hdr_crc_of`]).
     pub fn encode(&self) -> Result<[u8; REC_HDR_SIZE]> {
         self.check_fields()?;
+        let delta = self.pts.checked_sub(self.dts).ok_or(FormatError::Invalid("dts"))?;
+        let delta = i32::try_from(delta).map_err(|_| FormatError::Invalid("pts - dts out of range"))?;
         let raw = RecordHeaderRaw {
             magic: MAGIC_REC.into(),
             hdr_crc: 0.into(),
@@ -557,7 +574,8 @@ impl RecordHeader {
             ftype: self.ftype as u8,
             flags: self.flags.into(),
             pts: self.pts.into(),
-            dts: self.dts.into(),
+            dts_delta: delta.into(),
+            prev_crc: self.prev_crc.into(),
             t_key: self.t_key.into(),
             payload_crc: self.payload_crc.into(),
             total_len: self.total_len.into(),
@@ -570,7 +588,8 @@ impl RecordHeader {
     }
 
     /// Decode and validate a header (magic, header CRC, field sanity).
-    /// Does not check the payload; see [`RecordHeader::verify_payload`].
+    /// Does not check the payload ([`RecordHeader::verify_payload`]) or the
+    /// chain (`prev_crc`), which needs the previous record.
     pub fn decode(b: &[u8]) -> Result<Self> {
         if b.len() < REC_HDR_SIZE {
             return Err(FormatError::Short);
@@ -582,6 +601,7 @@ impl RecordHeader {
             return Err(FormatError::BadCrc);
         }
         let (raw, _) = RecordHeaderRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        let pts = raw.pts.get();
         let h = RecordHeader {
             seg_seq: raw.seg_seq.get(),
             rec_idx: raw.rec_idx.get(),
@@ -590,8 +610,9 @@ impl RecordHeader {
             stream_id: raw.stream_id,
             ftype: FType::try_from(raw.ftype)?,
             flags: raw.flags.get(),
-            pts: raw.pts.get(),
-            dts: raw.dts.get(),
+            pts,
+            dts: pts.checked_sub(raw.dts_delta.get() as i64).ok_or(FormatError::Invalid("dts"))?,
+            prev_crc: raw.prev_crc.get(),
             t_key: raw.t_key.get(),
             payload_crc: raw.payload_crc.get(),
             total_len: raw.total_len.get(),
@@ -605,10 +626,15 @@ impl RecordHeader {
     }
 }
 
+/// The CRC stored in an encoded header or block (bytes 4..8).
+pub fn hdr_crc_of(b: &[u8]) -> u32 {
+    le_u32(b, 4)
+}
+
 /// Append a complete record (header, payload, zero padding to `REC_ALIGN`)
 /// to `out`. Sets `hdr.len`, `hdr.payload_crc`, and — for non-fragments —
-/// `hdr.total_len`. Returns the on-disk size.
-pub fn encode_record(hdr: &mut RecordHeader, payload: &[u8], out: &mut Vec<u8>) -> Result<u64> {
+/// `hdr.total_len`. Returns `(on-disk size, header CRC)`.
+pub fn encode_record(hdr: &mut RecordHeader, payload: &[u8], out: &mut Vec<u8>) -> Result<(u64, u32)> {
     let len = u32::try_from(payload.len()).map_err(|_| FormatError::Invalid("len"))?;
     hdr.len = len;
     if hdr.flags & rflags::FRAG_MASK == 0 {
@@ -620,12 +646,20 @@ pub fn encode_record(hdr: &mut RecordHeader, payload: &[u8], out: &mut Vec<u8>) 
     out.extend_from_slice(&h);
     out.extend_from_slice(payload);
     out.resize(out.len() + (size as usize - REC_HDR_SIZE - payload.len()), 0);
-    Ok(size)
+    Ok((size, hdr_crc_of(&h)))
 }
 
 /// Append a PAD record occupying exactly `size` bytes (≥ `REC_HDR_SIZE`,
-/// multiple of `REC_ALIGN`).
-pub fn encode_pad(seg_seq: u64, rec_idx: u32, prev_len: u32, size: u64, out: &mut Vec<u8>) -> Result<()> {
+/// multiple of `REC_ALIGN`). Returns its header CRC.
+pub fn encode_pad(
+    seg_seq: u64,
+    rec_idx: u32,
+    prev_len: u32,
+    prev_crc: u32,
+    t_key: i64,
+    size: u64,
+    out: &mut Vec<u8>,
+) -> Result<u32> {
     if size < REC_HDR_SIZE as u64 || size % REC_ALIGN != 0 {
         return Err(FormatError::Invalid("pad size"));
     }
@@ -640,13 +674,120 @@ pub fn encode_pad(seg_seq: u64, rec_idx: u32, prev_len: u32, size: u64, out: &mu
         flags: 0,
         pts: 0,
         dts: 0,
-        t_key: 0,
+        prev_crc,
+        t_key,
         payload_crc: 0,
         total_len: len,
     };
-    out.extend_from_slice(&hdr.encode()?);
+    let h = hdr.encode()?;
+    out.extend_from_slice(&h);
     out.resize(out.len() + len as usize, 0);
-    Ok(())
+    Ok(hdr_crc_of(&h))
+}
+
+// ---------------------------------------------------------------------------
+// Stream info (payload of INFO records, §3.2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StreamKind {
+    Video = 1,
+    Audio = 2,
+    Meta = 3,
+}
+
+impl TryFrom<u8> for StreamKind {
+    type Error = FormatError;
+    fn try_from(v: u8) -> Result<Self> {
+        Ok(match v {
+            1 => StreamKind::Video,
+            2 => StreamKind::Audio,
+            3 => StreamKind::Meta,
+            _ => return Err(FormatError::Invalid("stream kind")),
+        })
+    }
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct StreamInfoRaw {
+    version: u8,
+    kind: u8,
+    channels: U16,
+    codec: [u8; 4],
+    timebase_num: U32,
+    timebase_den: U32,
+    width: U32,
+    height: U32,
+    sample_rate: U32,
+    extradata_len: U32,
+}
+
+const _: () = assert!(size_of::<StreamInfoRaw>() == 32);
+
+/// Stream description, repeated at the start of every segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub kind: StreamKind,
+    /// Codec fourcc, e.g. `*b"avc1"`, `*b"hvc1"`, `*b"mp4a"`, `*b"Opus"`.
+    pub codec: [u8; 4],
+    pub timebase_num: u32,
+    pub timebase_den: u32,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// avcC / hvcC / AudioSpecificConfig / OpusHead, as in MP4.
+    pub extradata: Vec<u8>,
+}
+
+impl StreamInfo {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.timebase_num == 0 || self.timebase_den == 0 {
+            return Err(FormatError::Invalid("timebase"));
+        }
+        let raw = StreamInfoRaw {
+            version: 1,
+            kind: self.kind as u8,
+            channels: self.channels.into(),
+            codec: self.codec,
+            timebase_num: self.timebase_num.into(),
+            timebase_den: self.timebase_den.into(),
+            width: self.width.into(),
+            height: self.height.into(),
+            sample_rate: self.sample_rate.into(),
+            extradata_len: u32::try_from(self.extradata.len()).map_err(|_| FormatError::Invalid("extradata"))?.into(),
+        };
+        let mut v = raw.as_bytes().to_vec();
+        v.extend_from_slice(&self.extradata);
+        Ok(v)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        let (raw, rest) = StreamInfoRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        if raw.version != 1 {
+            return Err(FormatError::Version(raw.version as u16));
+        }
+        let n = raw.extradata_len.get() as usize;
+        if rest.len() != n {
+            return Err(FormatError::Invalid("extradata_len"));
+        }
+        if raw.timebase_num.get() == 0 || raw.timebase_den.get() == 0 {
+            return Err(FormatError::Invalid("timebase"));
+        }
+        Ok(StreamInfo {
+            kind: StreamKind::try_from(raw.kind)?,
+            codec: raw.codec,
+            timebase_num: raw.timebase_num.get(),
+            timebase_den: raw.timebase_den.get(),
+            width: raw.width.get(),
+            height: raw.height.get(),
+            sample_rate: raw.sample_rate.get(),
+            channels: raw.channels.get(),
+            extradata: rest.to_vec(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

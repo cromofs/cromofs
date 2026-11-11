@@ -32,9 +32,11 @@ VFFS is a **set of circular logs on a raw block device**, not a general-purpose 
 
 These are what the tests (§11) must check.
 
-- **I1** After a crash, every record acknowledged as committed is recovered, absent media corruption.
-- **I2** Recovery never yields a record that was not written in that form (checked by CRCs, `seg_seq` and `vol_uuid`).
-- **I3** Per log, the recovered records are a prefix of the write order, minus records in reclaimed segments.
+- **I1** After a crash, every committed record is recovered, absent media corruption, unless its segment has been reclaimed. A segment counts as reclaimed once the writer has begun overwriting it, even if that overwrite was not yet committed: a ring destroys its oldest data before the replacement is durable.
+- **I2** Recovery never yields a record that was not written in that form (checked by CRCs, the `prev_crc` chain, `seg_seq` and `vol_uuid`).
+- **I3** Per log, the recovered records appear in write order: a subsequence of what was written. Uncommitted records may survive a crash partially and with gaps, never out of order.
+
+`crates/vffs/tests/crash.rs` checks I1–I3, I5 and I6 over randomized workloads with crashes. It also has a deterministic test for stale records resurrected after a resume (§7.2).
 - **I4** No byte of committed data is rewritten until its segment is reclaimed.
 - **I5** Every device write is `P`-aligned, within the log's single open segment, and at or after the previous write offset.
 - **I6** Mount and all read paths perform no writes.
@@ -121,8 +123,9 @@ The record header is 64 bytes:
 | 29 | ftype | u8 | `KEY=1, SEEK_P=2, OTHER=3, INFO=4, PAD=5` |
 | 30 | flags | u16 | `FRAG_FIRST`, `FRAG_MID`, `FRAG_LAST`, `CLOCK_DISCONT` |
 | 32 | pts | i64 | Stream timebase |
-| 40 | dts | i64 | Stream timebase |
-| 48 | t_key | i64 | ns (§8) |
+| 40 | dts_delta | i32 | `pts − dts`, in stream timebase (32 bits, like MP4's composition offset) |
+| 44 | prev_crc | u32 | `hdr_crc` of the previous record in this segment, or the segment header's CRC for record 0 (§7.2) |
+| 48 | t_key | i64 | ns (§8); INFO and PAD records carry the current `t_key` |
 | 56 | payload_crc | u32 | CRC32C of this fragment's payload |
 | 60 | total_len | u32 | Full payload length (same in every fragment) |
 
@@ -131,7 +134,7 @@ The record header is 64 bytes:
   - `KEY`: IDR or keyframe
   - `SEEK_P`: references only the GOP keyframe or a long-term reference
   - `OTHER`: any other frame (audio frames use `OTHER`)
-- **STREAM_INFO** (`INFO`): `stream_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes.
+- **STREAM_INFO** (`INFO`): `stream_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes. The encoded size is ≤ 2 KiB per stream.
 - **PAD**: a header with `len` covering the gap to the next `P` boundary. If the gap is under 64 bytes, the pad extends to the following boundary. Any trailing gap under 64 bytes at the end of the data area is zero-filled.
 
 ### 3.3 Segment summary (at offset `S − 4 KiB`, written last)
@@ -224,8 +227,25 @@ When probing segment `i`, read and classify its header:
 1. **Find `s0`** = `seg_seq` of segment 0. If segment 0 is `NONE` or `ERR`, probe forward to the first `CUR`. If there is none at all, the log is empty and the head is segment 0, offset 4 KiB.
 2. **Binary search.** The predicate `P(i) := CUR(i) ∧ seq(i) ≥ s0` is monotone. Segments up to the head were written in the current lap, after segment 0, so their seq ≥ s0. Segments after the head date from the previous lap or were never written, so their seq < s0 or they are `NONE`. On `ERR`, re-probe at `i+1`, `i+2`, …
 3. **Verify** by scanning up to `K = 8` headers past the candidate. If any is `CUR` with a higher seq, move the head forward and repeat. This covers abandoned segments that still hold stale headers (§7.3).
-4. **Find the end of valid data in the head segment.** Scan records from 4 KiB, accepting each only if `hdr_crc` is OK, `seg_seq` matches, `rec_idx` is sequential and `payload_crc` is OK. Stop at the first failure. Everything after it postdates the last flush.
-5. **Resume** at `align_up(end, P)`, rebuilding the RAP list, `last_kf`/`last_rap` and the clock state from the scan.
+4. **Find the end of valid data in the head segment.** Scan records from 4 KiB, accepting each only if:
+   - `hdr_crc` is OK,
+   - `seg_seq` matches,
+   - `rec_idx` is sequential,
+   - `prev_crc` equals the previous record's `hdr_crc` (the **chain**),
+   - `payload_crc` is OK.
+
+   Stop at the first failure. Everything after it postdates the last flush.
+
+   **Why the chain?** After a resume, the writer may write a record exactly as large as one that was lost. A stale record from before the crash then sits exactly where the next record belongs, with the right `seg_seq`, `rec_idx` and `prev_len`. Only the chain exposes it.
+5. **Resume at `end` itself**, not at the next aligned offset. The first write after mount re-emits the valid bytes `[align_down(end, P), end)` together with new records.
+   - **Why at `end`?** Resuming at `align_up(end, P)` would leave garbage between `end` and the next record, and every later scan would stop there.
+   - **Why this is safe (I4):** commits always end on `P` boundaries, so that block holds no committed data.
+
+   Also rebuild the RAP list, `last_kf`/`last_rap`, the stream infos and the clock from the scan:
+   - The epoch is the header's epoch plus the number of `t_key` decreases among the records.
+   - If the head segment has no INFO records, stream infos are taken from the previous segment.
+
+   **If the head segment is full but its summary is missing**, the summary is written on the first write after mount. If the summary is present, the next write opens the next segment. Mount itself never writes (I6).
 6. **Tail**: the oldest `CUR` segment. That's head + 1 when the ring is full; otherwise the first `CUR`.
 
 Cost: O(log n) header reads, plus K, plus one segment scan (≤ `S`).
@@ -236,6 +256,10 @@ On a write error, the writer retries once, then **abandons** the segment:
 1. best-effort discard of it;
 2. move to the next segment with `seg_seq + 1`;
 3. emit `segment_abandoned` and increase a counter.
+
+Buffered, not yet written data for the abandoned segment is dropped (`dropped_bytes`). It is at most one commit interval or one chunk. If more than K segments in a row fail, the writer reports `DeviceFailed`.
+
+**Live window:** the writer always advances segment index and `seg_seq` together, including on abandonment. A log of n segments therefore holds live seqs only in `(head_seq − n, head_seq]`. Readers ignore headers older than that: such a segment's overwrite was lost in a crash, and its remaining content was already reclaimed. Without this rule, reclaimed frames could reappear depending on where the ring walk starts.
 
 Readers treat non-`CUR` or out-of-sequence segments as holes. Because `seg_seq` isn't tied to position, skipping is safe; the verification scan in §7.2 step 3 tolerates abandoned segments that still carry stale headers, up to K in a row. A write-protect error (the card is worn out, §10) is different: it puts the volume into read-only mode.
 
@@ -252,7 +276,7 @@ Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be s
   - a larger backward step starts a **new epoch** (`epoch += 1`, with `t_key = wall`);
   - a forward jump > 60 s sets `CLOCK_DISCONT`.
 
-  Inside an epoch, `t_key` never decreases.
+  Inside an epoch, `t_key` never decreases. Equivalently, `t_key` decreases exactly when the epoch increments, so records don't store the epoch: recovery and indexing count the decreases. The first segment of a never-written log has `t_first = i64::MIN`.
 - **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, t_first, t_last, has_summary)` ordered by `seg_seq`. Epochs are contiguous `seg_seq` ranges, and each is binary-searchable by time.
 - **Lookup** returns **all** matches (one per epoch covering t), ordered by `seg_seq`. Presentation decides how to show them; the FUSE view puts later epochs at the plain path and earlier ones with a suffix such as `-e3`.
 
@@ -364,8 +388,8 @@ Optional fault modes:
 
 | | Scope | Done when |
 |---|---|---|
-| M0 | Workspace, `vffs-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
-| M1 | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
+| M0 ✅ | Workspace, `vffs-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
+| M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC/Opus) and `export` (MP4) | Ingest an ffmpeg-made file, then export and play at a chosen time |
 | M3 | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works |
 | M4 | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics |

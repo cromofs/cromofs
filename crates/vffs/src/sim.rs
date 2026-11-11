@@ -61,6 +61,8 @@ struct State {
     pending: Vec<Pending>,
     faults: Faults,
     stats: SimStats,
+    /// Writes must be aligned (offset and length) to this.
+    write_align: u64,
 }
 
 pub struct SimDev {
@@ -85,12 +87,18 @@ impl SimDev {
                 pending: Vec::new(),
                 faults: Faults::default(),
                 stats: SimStats::default(),
+                write_align: SIM_SECTOR,
             }),
         }
     }
 
     pub fn set_faults(&self, f: Faults) {
         self.st.lock().unwrap().faults = f;
+    }
+
+    /// Require writes aligned to `align` (e.g. the pad unit, to check I5).
+    pub fn set_write_align(&self, align: u64) {
+        self.st.lock().unwrap().write_align = align;
     }
 
     pub fn stats(&self) -> SimStats {
@@ -126,6 +134,19 @@ impl SimDev {
             } else if r < opts.p_tear + opts.p_keep {
                 let o = p.off as usize;
                 img[o..o + p.data.len()].copy_from_slice(&p.data);
+            }
+        }
+        SimDev::from_image(img)
+    }
+
+    /// Deterministic crash: pending write number `i` (in issue order)
+    /// persists completely iff `keep(i)`.
+    pub fn crash_select(&self, keep: impl Fn(usize) -> bool) -> SimDev {
+        let st = self.st.lock().unwrap();
+        let mut img = st.durable.clone();
+        for (i, p) in st.pending.iter().enumerate() {
+            if keep(i) {
+                img[p.off as usize..p.off as usize + p.data.len()].copy_from_slice(&p.data);
             }
         }
         SimDev::from_image(img)
@@ -172,6 +193,9 @@ impl BlockDev for SimDev {
     fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         check(off, buf.len(), st.cur.len())?;
+        if off % st.write_align != 0 || buf.len() as u64 % st.write_align != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "write not aligned to write_align"));
+        }
         if let Some(limit) = st.faults.write_protect_after {
             if st.stats.bytes_written + buf.len() as u64 > limit {
                 return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "simulated write protect"));

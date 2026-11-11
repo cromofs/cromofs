@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use vffs::format::Superblock;
-use vffs::{BlockDev, FileDev, MkfsOptions, SegProbe, Volume, mkfs, plan, scan_segment};
+use vffs::format::{FType, StreamInfo, StreamKind, Superblock};
+use vffs::{BlockDev, FileDev, Frame, MkfsOptions, Recorder, SegProbe, Volume, WriterConfig, mkfs, plan, scan_segment};
 
 #[derive(Parser)]
 #[command(name = "vffs", version, about = "VFFS — Video Flash Filesystem tools")]
@@ -46,6 +46,23 @@ enum Cmd {
     },
     /// Show volume superblock and layout.
     Info { target: PathBuf },
+    /// Record a synthetic video stream (for testing the write path).
+    Synth {
+        target: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        log: u16,
+        /// Seconds of video to record.
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+        /// Average bitrate in bits/s (e.g. 8M).
+        #[arg(long, default_value = "8M", value_parser = parse_rate)]
+        bitrate: u64,
+        #[arg(long, default_value_t = 30)]
+        fps: u64,
+        /// GOP length in seconds (keyframe interval).
+        #[arg(long, default_value_t = 4)]
+        gop: u64,
+    },
     /// Inspect segments of a log (read-only).
     Dump {
         target: PathBuf,
@@ -66,6 +83,7 @@ fn main() -> Result<()> {
             cmd_mkfs(&target, size, seg_size, pad, logs, discard, force, dry_run)
         }
         Cmd::Info { target } => cmd_info(&target),
+        Cmd::Synth { target, log, seconds, bitrate, fps, gop } => cmd_synth(&target, log, seconds, bitrate, fps, gop),
         Cmd::Dump { target, log, seg, limit } => cmd_dump(&target, log, seg, limit),
     }
 }
@@ -212,6 +230,85 @@ fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<(
     Ok(())
 }
 
+fn cmd_synth(target: &Path, log: u16, seconds: u64, bitrate: u64, fps: u64, gop: u64) -> Result<()> {
+    if fps == 0 || gop == 0 {
+        bail!("fps and gop must be > 0");
+    }
+    let dev = FileDev::open(target, true).with_context(|| format!("opening {}", target.display()))?;
+    let mut rec = Recorder::open(Volume::open(dev)?, WriterConfig::default())?;
+    let before = rec.position(log).context("no such log")?;
+    rec.set_stream(
+        log,
+        0,
+        StreamInfo {
+            kind: StreamKind::Video,
+            codec: *b"avc1",
+            timebase_num: 1,
+            timebase_den: 90_000,
+            width: 1920,
+            height: 1080,
+            sample_rate: 0,
+            channels: 0,
+            extradata: vec![],
+        },
+    )?;
+    // Keyframes are 10x a P-frame; sizes chosen so the average hits `bitrate`.
+    let gop_frames = gop * fps;
+    let unit = bitrate / 8 * gop / (gop_frames + 9);
+    let key = vec![0xA5u8; (unit * 10) as usize];
+    let p = vec![0x5Au8; unit as usize];
+    let start = std::time::Instant::now();
+    let wall0 = now_ns() as i64;
+    let mut max_commit = std::time::Duration::ZERO;
+    for i in 0..seconds * fps {
+        let ftype = if i % gop_frames == 0 {
+            FType::Key
+        } else if i % fps == 0 {
+            FType::SeekP
+        } else {
+            FType::Other
+        };
+        let data = if ftype == FType::Key { &key } else { &p };
+        let pts = (i * 90_000 / fps) as i64;
+        rec.append(
+            log,
+            &Frame { stream_id: 0, ftype, pts, dts: pts, wall_ns: wall0 + (i * 1_000_000_000 / fps) as i64, data },
+        )?;
+        if i % fps == fps - 1 {
+            let t = std::time::Instant::now();
+            rec.commit()?;
+            max_commit = max_commit.max(t.elapsed());
+        }
+    }
+    rec.commit()?;
+    let el = start.elapsed();
+    let s = rec.stats(log);
+    let after = rec.position(log).unwrap();
+    println!(
+        "recorded {seconds} s @ {} Mb/s in {:.2} s ({:.1}x realtime)",
+        bitrate as f64 / 1e6,
+        el.as_secs_f64(),
+        seconds as f64 / el.as_secs_f64()
+    );
+    println!(
+        "  frames {}  payload {}  device {}  host WAF {:.4}",
+        s.frames,
+        fmt_bytes(s.payload_bytes),
+        fmt_bytes(s.device_bytes),
+        s.waf()
+    );
+    println!(
+        "  pad {}  segments closed {}  commits {}  max commit {:.1} ms",
+        fmt_bytes(s.pad_bytes),
+        s.segments_closed,
+        s.commits,
+        max_commit.as_secs_f64() * 1e3
+    );
+    println!("  position before {:?}", before);
+    println!("  position after  {:?}", after);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
@@ -230,6 +327,19 @@ fn parse_size(s: &str) -> Result<u64, String> {
         _ => return Err(format!("bad size suffix in '{s}'")),
     };
     n.checked_mul(mult).ok_or_else(|| format!("size overflow '{s}'"))
+}
+
+/// Bits per second with optional decimal K/M/G suffix (e.g. "8M", "500K").
+fn parse_rate(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last().map(|c| c.to_ascii_uppercase()) {
+        Some('K') => (&s[..s.len() - 1], 1_000),
+        Some('M') => (&s[..s.len() - 1], 1_000_000),
+        Some('G') => (&s[..s.len() - 1], 1_000_000_000),
+        _ => (s, 1),
+    };
+    let n: f64 = num.parse().map_err(|_| format!("bad rate '{s}'"))?;
+    Ok((n * mult as f64) as u64)
 }
 
 fn parse_log(s: &str) -> Result<(String, u32), String> {

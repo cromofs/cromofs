@@ -74,6 +74,7 @@ fn sample_rec() -> RecordHeader {
         flags: 0,
         pts: 9000,
         dts: 9000,
+        prev_crc: 0,
         t_key: 1,
         payload_crc: 0,
         total_len: 0,
@@ -85,7 +86,7 @@ fn record_roundtrip_and_payload() {
     let mut h = sample_rec();
     let payload = b"hello, frame";
     let mut out = Vec::new();
-    let size = encode_record(&mut h, payload, &mut out).unwrap();
+    let (size, _) = encode_record(&mut h, payload, &mut out).unwrap();
     assert_eq!(size as usize, out.len());
     assert_eq!(out.len() % 8, 0);
     let d = RecordHeader::decode(&out).unwrap();
@@ -111,12 +112,12 @@ fn record_header_corruption_detected() {
 #[test]
 fn pad_record() {
     let mut out = Vec::new();
-    encode_pad(5, 3, 128, 4000, &mut out).unwrap();
+    encode_pad(5, 3, 128, 0, 0, 4000, &mut out).unwrap();
     assert_eq!(out.len(), 4000);
     let d = RecordHeader::decode(&out).unwrap();
     assert_eq!(d.ftype, FType::Pad);
     assert_eq!(d.size_on_disk(), 4000);
-    assert!(encode_pad(5, 3, 0, 60, &mut Vec::new()).is_err());
+    assert!(encode_pad(5, 3, 0, 0, 0, 60, &mut Vec::new()).is_err());
 }
 
 #[test]
@@ -173,17 +174,44 @@ proptest! {
     fn record_roundtrip(
         payload in proptest::collection::vec(any::<u8>(), 0..2000),
         seg_seq in 1u64.., rec_idx: u32, stream_id in 0u8..16, ft in 1u8..5,
-        pts: i64, dts: i64, t_key: i64, prev_len: u32,
+        pts in -(1i64 << 60)..(1i64 << 60), delta: i32, t_key: i64, prev_len: u32, prev_crc: u32,
     ) {
         let mut h = RecordHeader {
             seg_seq, rec_idx, len: 0, prev_len, stream_id,
-            ftype: FType::try_from(ft).unwrap(), flags: 0, pts, dts, t_key, payload_crc: 0, total_len: 0,
+            ftype: FType::try_from(ft).unwrap(), flags: 0, pts, dts: pts - delta as i64, prev_crc, t_key,
+            payload_crc: 0, total_len: 0,
         };
         let mut out = Vec::new();
-        let size = encode_record(&mut h, &payload, &mut out).unwrap();
+        let (size, crc) = encode_record(&mut h, &payload, &mut out).unwrap();
+        prop_assert_eq!(crc, hdr_crc_of(&out));
         prop_assert_eq!(size, record_size(payload.len() as u32));
         let d = RecordHeader::decode(&out).unwrap();
         prop_assert_eq!(d, h);
         prop_assert!(d.verify_payload(&out[REC_HDR_SIZE..REC_HDR_SIZE + payload.len()]));
     }
+}
+
+#[test]
+fn dts_delta_range_enforced() {
+    let mut h = sample_rec();
+    h.dts = h.pts - (1i64 << 33);
+    assert!(h.encode().is_err());
+}
+
+#[test]
+fn stream_info_roundtrip() {
+    let si = StreamInfo {
+        kind: StreamKind::Video,
+        codec: *b"avc1",
+        timebase_num: 1,
+        timebase_den: 90000,
+        width: 1920,
+        height: 1080,
+        sample_rate: 0,
+        channels: 0,
+        extradata: vec![1, 2, 3, 4, 5],
+    };
+    let b = si.encode().unwrap();
+    assert_eq!(StreamInfo::decode(&b).unwrap(), si);
+    assert!(StreamInfo::decode(&b[..b.len() - 1]).is_err());
 }

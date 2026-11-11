@@ -1,6 +1,8 @@
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use vffs::format::{BLOCK_SIZE, DATA_OFF, FType, RecordHeader, SegHeader, StreamPtrs, encode_pad, encode_record};
+use vffs::format::{
+    BLOCK_SIZE, DATA_OFF, FType, RecordHeader, SegHeader, StreamPtrs, encode_pad, encode_record, hdr_crc_of,
+};
 use vffs::sim::{CrashOpts, SimDev};
 use vffs::{BlockDev, MkfsOptions, SbSource, ScanStop, SegProbe, Volume, mkfs, scan_segment};
 
@@ -57,7 +59,7 @@ fn seg_header(seq: u64, idx: u32, uuid: [u8; 16]) -> SegHeader {
     }
 }
 
-fn rec(seq: u64, idx: u32, prev_len: u32) -> RecordHeader {
+fn rec(seq: u64, idx: u32, prev_len: u32, prev_crc: u32) -> RecordHeader {
     RecordHeader {
         seg_seq: seq,
         rec_idx: idx,
@@ -68,6 +70,7 @@ fn rec(seq: u64, idx: u32, prev_len: u32) -> RecordHeader {
         flags: 0,
         pts: idx as i64,
         dts: idx as i64,
+        prev_crc,
         t_key: idx as i64,
         payload_crc: 0,
         total_len: 0,
@@ -94,21 +97,25 @@ fn probe_classifies_segments() {
 }
 
 /// Build a segment image: header + `n` records with `payload` bytes each.
-fn build_segment(seq: u64, n: u32, payload: usize) -> (Vec<u8>, Vec<u32>) {
+/// Returns (bytes, record offsets, last header CRC).
+fn build_segment(seq: u64, n: u32, payload: usize) -> (Vec<u8>, Vec<u32>, u32) {
     let mut buf = seg_header(seq, 0, [0xAB; 16]).encode().unwrap().to_vec();
     let mut offs = Vec::new();
     let mut prev = 0u32;
+    let mut crc = hdr_crc_of(&buf);
     for i in 0..n {
         offs.push(buf.len() as u32);
-        let mut h = rec(seq, i, prev);
-        prev = encode_record(&mut h, &vec![i as u8; payload], &mut buf).unwrap() as u32;
+        let mut h = rec(seq, i, prev, crc);
+        let (size, c) = encode_record(&mut h, &vec![i as u8; payload], &mut buf).unwrap();
+        prev = size as u32;
+        crc = c;
     }
-    (buf, offs)
+    (buf, offs, crc)
 }
 
 #[test]
 fn scan_accepts_valid_prefix() {
-    let (body, offs) = build_segment(5, 10, 300);
+    let (body, offs, _) = build_segment(5, 10, 300);
     let mut seg = vec![0u8; SEG as usize];
     seg[..body.len()].copy_from_slice(&body);
     let s = scan_segment(&seg, 5);
@@ -131,8 +138,8 @@ fn scan_accepts_valid_prefix() {
 #[test]
 fn scan_stops_at_stale_records_from_previous_lap() {
     // Previous lap filled the segment with seq 3; current lap (seq 9) wrote 2 records.
-    let (old, _) = build_segment(3, 40, 1000);
-    let (new, offs) = build_segment(9, 2, 1000);
+    let (old, _, _) = build_segment(3, 40, 1000);
+    let (new, offs, _) = build_segment(9, 2, 1000);
     let mut seg = vec![0u8; SEG as usize];
     seg[..old.len()].copy_from_slice(&old);
     seg[..new.len()].copy_from_slice(&new);
@@ -144,10 +151,10 @@ fn scan_stops_at_stale_records_from_previous_lap() {
 
 #[test]
 fn scan_full_segment_with_pad() {
-    let (mut body, _) = build_segment(7, 3, 500);
+    let (mut body, _, crc) = build_segment(7, 3, 500);
     let data_end = SEG as usize - BLOCK_SIZE;
     let gap = (data_end - body.len()) as u64;
-    encode_pad(7, 3, 0, gap, &mut body).unwrap();
+    encode_pad(7, 3, 0, crc, 0, gap, &mut body).unwrap();
     let mut seg = vec![0u8; SEG as usize];
     seg[..body.len()].copy_from_slice(&body);
     let s = scan_segment(&seg, 7);
@@ -168,4 +175,25 @@ fn mkfs_wipes_foreign_signatures() {
     // Log segments untouched.
     assert_eq!(img[SEG as usize], 0xFF);
     assert!(Volume::open(&d).is_ok());
+}
+
+#[test]
+fn scan_rejects_stale_record_with_matching_size() {
+    // Records 0..4 written; then (after a "crash") record 1 is rewritten with
+    // different content but the same size. Old record 2 sits exactly where
+    // the new record 2 would be, with matching seq, rec_idx and prev_len —
+    // only the CRC chain exposes it as stale.
+    let (body, offs, _) = build_segment(5, 4, 300);
+    let mut seg = vec![0u8; SEG as usize];
+    seg[..body.len()].copy_from_slice(&body);
+    let prev_crc = hdr_crc_of(&seg[offs[0] as usize..]);
+    let mut h = rec(5, 1, offs[1] - offs[0], prev_crc);
+    h.pts = 999;
+    let mut new1 = Vec::new();
+    encode_record(&mut h, &[0xEE; 300], &mut new1).unwrap();
+    seg[offs[1] as usize..offs[1] as usize + new1.len()].copy_from_slice(&new1);
+    let s = scan_segment(&seg, 5);
+    assert_eq!(s.records.len(), 2);
+    assert_eq!(s.stop, ScanStop::ChainMismatch);
+    assert_eq!(s.end, offs[2]);
 }
