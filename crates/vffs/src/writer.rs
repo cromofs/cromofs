@@ -5,11 +5,13 @@
 //! writes buffered data and issues a single device flush. Opening a recorder
 //! performs recovery (§7) without writing anything (I6).
 
+use std::collections::VecDeque;
 use std::io;
 
 use vffs_format::{
-    BLOCK_SIZE, DATA_OFF, FType, MAX_STREAMS, Ptr, REC_ALIGN, REC_HDR_SIZE, RapEntry, RecordHeader, SegHeader,
-    StreamInfo, StreamPtrs, Summary, align_up, encode_pad, encode_record, hdr_crc_of, rflags, summary_off,
+    BLOCK_SIZE, DATA_OFF, DirEntry, FType, MAX_DIR_ENTRIES, MAX_RAPS, MAX_STREAMS, PAD_STREAM, Ptr, REC_ALIGN,
+    REC_HDR_SIZE, RapEntry, RecordHeader, SegHeader, StreamInfo, StreamPtrs, Summary, align_up, dir_payload_len,
+    encode_dir, encode_pad, encode_record, hdr_crc_of, rflags, sflags, summary_off,
 };
 
 use crate::dev::BlockDev;
@@ -27,11 +29,20 @@ pub const MAX_INFO_BYTES: usize = 2048;
 pub struct WriterConfig {
     /// Buffered data is written out in multiples of this (≥ pad unit).
     pub chunk: usize,
+    /// Write a directory of the previous segments (§7.5) into every segment
+    /// whose `seg_seq` is a multiple of this, so readers can build the index
+    /// from 1/`dir_every` of the headers. 0 turns it off; at most
+    /// `MAX_DIR_ENTRIES`. Ignored when the segment is too small to hold one.
+    pub dir_every: u16,
 }
+
+/// Default directory period: 128 entries make a 5 KiB record, so a cold
+/// index build reads one 12 KiB block run per 128 segments (0.5 GiB at 4 MiB).
+pub const DEFAULT_DIR_EVERY: u16 = 128;
 
 impl Default for WriterConfig {
     fn default() -> Self {
-        WriterConfig { chunk: 256 * 1024 }
+        WriterConfig { chunk: 256 * 1024, dir_every: DEFAULT_DIR_EVERY }
     }
 }
 
@@ -149,6 +160,11 @@ struct OpenSeg {
     prev_len: u32,
     prev_crc: u32,
     raps: Vec<RapEntry>,
+    /// The header's `epoch`, `t_first` and CRC, for the summary and the
+    /// directory entry.
+    hdr_epoch: u32,
+    hdr_t_first: i64,
+    hdr_crc: u32,
 }
 
 pub(crate) struct LogWriter {
@@ -171,8 +187,16 @@ pub(crate) struct LogWriter {
     clock: Clock,
     consecutive_abandons: u32,
     /// Summaries of closed segments, held until the segment's data area has
-    /// been flushed: (segment index, device offset, block). See `close_seg`.
-    held_summaries: Vec<(u32, u64, Box<vffs_format::Block>)>,
+    /// been flushed: (segment index, device offset, block, directory entry).
+    /// See `close_seg`.
+    held_summaries: Vec<(u32, u64, Box<vffs_format::Block>, DirEntry)>,
+    /// Directory period (§7.5); 0 = off.
+    dir_every: u16,
+    /// Closed segments with a written summary, oldest first, at most
+    /// `dir_every`: what the next directory lists. A directory is only ever
+    /// emitted right after the header-barrier flush, so everything here is
+    /// durable by then.
+    dir_hist: VecDeque<DirEntry>,
     pub(crate) stats: WriterStats,
 }
 
@@ -212,6 +236,8 @@ impl LogWriter {
             clock: Clock::new(),
             consecutive_abandons: 0,
             held_summaries: Vec::new(),
+            dir_every: dir_every_for(cfg.dir_every, sb.seg_size),
+            dir_hist: VecDeque::new(),
             stats: WriterStats::default(),
         };
         let Some(head) = find_head(vol, log_id)? else { return Ok(w) };
@@ -235,7 +261,8 @@ impl LogWriter {
             w.recover_streams_from(vol, (idx + w.nsegs - 1) % w.nsegs, hdr.seg_seq - 1);
         }
 
-        let complete = scan.end == w.data_end && vol.read_summary(log_id, idx, hdr.seg_seq)?.is_some();
+        let complete = scan.end == w.data_end && vol.read_summary(log_id, idx, hdr.seg_seq, hdr.crc)?.is_some();
+        w.seed_dir(vol, idx, hdr.seg_seq, complete);
         if complete {
             return Ok(w);
         }
@@ -267,8 +294,43 @@ impl LogWriter {
             prev_len: last.map_or(0, |r| r.hdr.size_on_disk() as u32),
             prev_crc: last.map_or(hdr_crc_of(&seg[..BLOCK_SIZE]), |r| r.hdr_crc),
             raps,
+            hdr_epoch: hdr.epoch,
+            hdr_t_first: hdr.t_first,
+            hdr_crc: hdr.crc,
         });
         Ok(w)
+    }
+
+    /// Directory entries for the segments before the head, read from disk, so
+    /// directories stay complete across writer restarts. (What was readable
+    /// after a restart without a power cut may still sit in the device cache;
+    /// the barrier flush before the next directory makes it durable.)
+    fn seed_dir<D: BlockDev>(&mut self, vol: &Volume<D>, head_idx: u32, head_seq: u64, head_closed: bool) {
+        if self.dir_every == 0 {
+            return;
+        }
+        let back = (self.dir_every as u64).min(self.nsegs as u64 - 1);
+        let last = if head_closed { head_seq } else { head_seq - 1 };
+        let first = (head_seq + 1).saturating_sub(back).max(1);
+        for seq in first..=last {
+            let idx = ((head_idx as u64 + self.nsegs as u64 - (head_seq - seq)) % self.nsegs as u64) as u32;
+            let Ok(SegProbe::Cur(h)) = vol.probe(self.log_id, idx) else { continue };
+            if h.seg_seq != seq {
+                continue;
+            }
+            if let Ok(Some(sm)) = vol.read_summary(self.log_id, idx, seq, h.crc) {
+                self.dir_push(DirEntry {
+                    seg_idx: idx,
+                    seg_seq: seq,
+                    epoch: h.epoch,
+                    t_first: h.t_first,
+                    t_last: sm.t_last,
+                    epoch_last: sm.epoch_last,
+                    sum_flags: sm.flags,
+                    hdr_crc: h.crc,
+                });
+            }
+        }
     }
 
     /// Update streams, pointers and clock from a segment's valid records.
@@ -391,7 +453,10 @@ impl LogWriter {
         debug_assert!(self.seg.is_none());
         // Ring wrapped within one commit interval: the held summary is moot.
         let idx = self.next_idx;
-        self.held_summaries.retain(|(i, _, _)| *i != idx);
+        self.held_summaries.retain(|(i, _, _, _)| *i != idx);
+        // This overwrites the segment one lap back: forget it.
+        let gone = self.next_seq.saturating_sub(self.nsegs as u64);
+        self.dir_hist.retain(|e| e.seg_seq > gone);
         let hdr = SegHeader {
             log_id: self.log_id,
             flags: 0,
@@ -400,6 +465,8 @@ impl LogWriter {
             seg_idx: self.next_idx,
             t_first: self.clock.t_key,
             epoch: self.clock.epoch,
+            dir_every: self.dir_every,
+            crc: 0,
             streams: self.ptrs.clone(),
         };
         let block = hdr.encode()?;
@@ -413,6 +480,9 @@ impl LogWriter {
             prev_len: 0,
             prev_crc: hdr_crc_of(&block[..]),
             raps: Vec::new(),
+            hdr_epoch: hdr.epoch,
+            hdr_t_first: hdr.t_first,
+            hdr_crc: hdr_crc_of(&block[..]),
         });
         // Header barrier (§6): write the header block alone and flush before
         // any data goes into the segment. Otherwise a crash could keep new
@@ -425,11 +495,52 @@ impl LogWriter {
         }
         dev.flush()?;
         self.stats.barrier_flushes += 1;
+        if self.dir_every > 0 && hdr.seg_seq % self.dir_every as u64 == 0 && !self.dir_hist.is_empty() {
+            self.emit_dir()?;
+        }
         for id in 0..self.streams.len() {
             if let Some(si) = self.streams[id].clone() {
                 self.emit_info(id as u8, &si)?;
             }
         }
+        Ok(())
+    }
+
+    fn dir_push(&mut self, e: DirEntry) {
+        if self.dir_every > 0 {
+            self.dir_hist.push_back(e);
+            while self.dir_hist.len() > self.dir_every as usize {
+                self.dir_hist.pop_front();
+            }
+        }
+    }
+
+    /// The directory record (§7.5): first in the segment, before the INFOs.
+    fn emit_dir(&mut self) -> Result<()> {
+        let entries: Vec<DirEntry> = self.dir_hist.iter().copied().collect();
+        let payload = encode_dir(&entries)?;
+        let t_key = self.clock.t_key;
+        let seg = self.seg.as_mut().expect("open segment");
+        let mut h = RecordHeader {
+            seg_seq: seg.seq,
+            rec_idx: seg.rec_idx,
+            len: 0,
+            prev_len: seg.prev_len,
+            stream_id: PAD_STREAM,
+            ftype: FType::Dir,
+            flags: 0,
+            pts: 0,
+            dts: 0,
+            prev_crc: seg.prev_crc,
+            t_key,
+            payload_crc: 0,
+            total_len: 0,
+        };
+        let (size, crc) = encode_record(&mut h, &payload, &mut seg.buf)?;
+        seg.off += size as u32;
+        seg.rec_idx += 1;
+        seg.prev_len = size as u32;
+        seg.prev_crc = crc;
         Ok(())
     }
 
@@ -477,8 +588,19 @@ impl LogWriter {
         }
         self.stats.pad_bytes += gap;
         seg.off = data_end;
+        let entry = DirEntry {
+            seg_idx: seg.idx,
+            seg_seq: seg.seq,
+            epoch: seg.hdr_epoch,
+            t_first: seg.hdr_t_first,
+            t_last: t_key,
+            epoch_last: epoch,
+            sum_flags: if seg.raps.len() > MAX_RAPS { sflags::TRUNCATED } else { 0 },
+            hdr_crc: seg.hdr_crc,
+        };
         let summary = Summary {
             seg_seq: seg.seq,
+            hdr_crc: seg.hdr_crc,
             t_last: t_key,
             nrecs: seg.rec_idx,
             flags: 0,
@@ -494,7 +616,7 @@ impl LogWriter {
             // is durable, so readers may trust it instead of scanning. Written
             // together, a crash could persist the summary but lose a data chunk.
             let off = self.seg_dev_off(idx) + summary_off(self.seg_size) as u64;
-            self.held_summaries.push((idx, off, block));
+            self.held_summaries.push((idx, off, block, entry));
             self.seg = None;
             self.next_idx = (idx + 1) % self.nsegs;
             self.next_seq = seq + 1;
@@ -632,9 +754,12 @@ impl LogWriter {
     /// They become durable with the next flush; until then readers scan.
     /// A failed write just leaves the segment without a summary.
     fn write_summaries<D: BlockDev>(&mut self, dev: &D) -> Result<()> {
-        for (_, off, block) in std::mem::take(&mut self.held_summaries) {
+        for (_, off, block, entry) in std::mem::take(&mut self.held_summaries) {
             match dev.write_at(&block[..], off) {
-                Ok(()) => self.stats.device_bytes += block.len() as u64,
+                Ok(()) => {
+                    self.stats.device_bytes += block.len() as u64;
+                    self.dir_push(entry);
+                }
                 Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => return Err(Error::WriteProtected),
                 Err(_) => {}
             }
@@ -673,6 +798,14 @@ impl LogWriter {
         }
         if self.seg.as_ref().unwrap().off == data_end { self.close_seg(dev) } else { self.write_out(dev, true) }
     }
+}
+
+/// The directory period to use: `want`, clamped to `MAX_DIR_ENTRIES`, or 0
+/// if a full directory record would take more than 1/16 of the data area.
+fn dir_every_for(want: u16, seg_size: u32) -> u16 {
+    let n = (want as usize).min(MAX_DIR_ENTRIES);
+    let rec = REC_HDR_SIZE + dir_payload_len(n);
+    if n == 0 || rec * 16 > (summary_off(seg_size) - DATA_OFF) as usize { 0 } else { n as u16 }
 }
 
 // ---------------------------------------------------------------------------

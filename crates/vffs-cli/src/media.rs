@@ -227,8 +227,9 @@ pub struct ExportArgs<'a> {
 }
 
 /// Resolve `--at`: absolute (RFC 3339 / Unix seconds) or relative to the
-/// chosen epoch: `start`, `end`, `start+S`, `end-S`.
-fn resolve_time(spans: &[EpochSpan], at: &str, epoch: Option<u32>) -> Result<(EpochSpan, i64)> {
+/// chosen epoch: `start`, `end`, `start+S`, `end-S`. An absolute time just
+/// before a recording starts (within `dur`) resolves to its start.
+fn resolve_time(spans: &[EpochSpan], at: &str, epoch: Option<u32>, dur: i64) -> Result<(EpochSpan, i64)> {
     let pick = |pred: &dyn Fn(&EpochSpan) -> bool| -> Option<EpochSpan> {
         spans.iter().rev().find(|s| epoch.is_none_or(|e| s.epoch == e) && pred(s)).copied()
     };
@@ -241,8 +242,18 @@ fn resolve_time(spans: &[EpochSpan], at: &str, epoch: Option<u32>) -> Result<(Ep
         (s, s.t_end + if r.is_empty() { 0 } else { timefmt::parse_secs(r).context("bad offset")? })
     } else {
         let t = timefmt::parse_abs(at).context("bad --at time")?;
-        let s = pick(&|s| s.covers(t)).with_context(|| format!("no recording at {}", timefmt::format(t)))?;
-        (s, t)
+        match pick(&|s| s.covers(t)) {
+            Some(s) => (s, t),
+            None => {
+                let s = spans
+                    .iter()
+                    .filter(|s| epoch.is_none_or(|e| s.epoch == e) && s.t_start > t && s.t_start - t < dur)
+                    .min_by_key(|s| s.t_start)
+                    .copied()
+                    .with_context(|| format!("no recording at {}", timefmt::format(t)))?;
+                (s, s.t_start)
+            }
+        }
     };
     if !span.covers(t) {
         bail!(
@@ -261,7 +272,7 @@ pub fn export(a: ExportArgs) -> Result<()> {
     let vol = Volume::open(dev)?;
     let logs = Logs::new(&vol, 8);
     let rd = logs.get(a.log)?;
-    let (span, t) = resolve_time(&rd.index().spans, a.at, a.epoch)?;
+    let (span, t) = resolve_time(&rd.index().spans, a.at, a.epoch, a.duration_ns)?;
     let audio = match a.audio {
         Some(x) => x,
         None => logs.find_audio(a.log)?,

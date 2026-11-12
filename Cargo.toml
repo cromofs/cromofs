@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-fuse", "crates/vffs-capi", "crates/vffs-cli"]
+members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-health", "crates/vffs-fuse", "crates/vffs-capi", "crates/vffs-cli"]
 # vffs-fuse needs libfuse (macFUSE) to build on macOS; build it explicitly.
-default-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-capi", "crates/vffs-cli"]
+default-members = ["crates/vffs-format", "crates/vffs", "crates/vffs-media", "crates/vffs-view", "crates/vffs-health", "crates/vffs-capi", "crates/vffs-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ vffs = { path = "crates/vffs" }
 vffs-media = { path = "crates/vffs-media" }
 vffs-view = { path = "crates/vffs-view" }
 vffs-fuse = { path = "crates/vffs-fuse" }
+vffs-health = { path = "crates/vffs-health" }
 zerocopy = { version = "0.8", features = ["derive"] }
 crc32c = "0.6"
 thiserror = "2"

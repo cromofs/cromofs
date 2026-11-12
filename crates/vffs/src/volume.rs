@@ -4,8 +4,9 @@
 use std::io;
 
 use vffs_format::{
-    BLOCK_SIZE, DATA_OFF, FormatError, LogDesc, MAX_SEG_SIZE, MIN_SEG_SIZE, REC_HDR_SIZE, RecordHeader, SegHeader,
-    Summary, Superblock, hdr_crc_of, summary_off,
+    BLOCK_SIZE, DATA_OFF, DirEntry, FType, FormatError, LogDesc, MAX_SEG_SIZE, MIN_SEG_SIZE, REC_HDR_SIZE,
+    RecordHeader, SegHeader, Summary, Superblock, align_up, decode_dir, dir_payload_len, hdr_crc_of, rflags,
+    summary_off,
 };
 
 use crate::dev::BlockDev;
@@ -249,12 +250,51 @@ impl<D: BlockDev> Volume<D> {
         Ok(buf)
     }
 
-    /// Read and decode a segment's summary, if valid for `seg_seq`.
-    pub fn read_summary(&self, log_id: u16, idx: u32, seg_seq: u64) -> Result<Option<Summary>> {
+    /// Read segment `idx`'s header and, if it is the first record, its
+    /// directory (§7.5), in one read sized for `max_entries`. Returns the
+    /// header if it is current and carries `seg_seq`, and the entries if the
+    /// directory record is valid (CRCs, chain, and it fits the read).
+    pub fn read_dir(
+        &self,
+        log_id: u16,
+        idx: u32,
+        seg_seq: u64,
+        max_entries: usize,
+    ) -> Result<Option<(SegHeader, Option<Vec<DirEntry>>)>> {
+        let off = self.seg_offset(log_id, idx)?;
+        let want = DATA_OFF as u64 + (REC_HDR_SIZE + dir_payload_len(max_entries)) as u64;
+        let len = align_up(want, BLOCK_SIZE as u64).min(summary_off(self.sb.seg_size) as u64) as usize;
+        let mut b = vec![0u8; len];
+        if self.dev.read_at(&mut b, off).is_err() {
+            return Ok(None);
+        }
+        let hdr = match SegHeader::decode(&b[..BLOCK_SIZE]) {
+            Ok(h) if h.vol_uuid == self.sb.vol_uuid && h.log_id == log_id && h.seg_idx == idx && h.seg_seq == seg_seq => h,
+            _ => return Ok(None),
+        };
+        let o = DATA_OFF as usize;
+        let entries = RecordHeader::decode(&b[o..o + REC_HDR_SIZE]).ok().and_then(|r| {
+            let p = o + REC_HDR_SIZE;
+            let ok = r.ftype == FType::Dir
+                && r.seg_seq == seg_seq
+                && r.rec_idx == 0
+                && r.flags & rflags::FRAG_MASK == 0
+                && r.prev_crc == hdr_crc_of(&b[..BLOCK_SIZE])
+                && p + r.len as usize <= b.len()
+                && r.verify_payload(&b[p..p + r.len as usize]);
+            if ok { decode_dir(&b[p..p + r.len as usize]).ok() } else { None }
+        });
+        Ok(Some((hdr, entries)))
+    }
+
+    /// Read and decode a segment's summary, if it belongs to the header with
+    /// `seg_seq` and CRC `hdr_crc` (a summary from a previous format or lap
+    /// with the same seq doesn't).
+    pub fn read_summary(&self, log_id: u16, idx: u32, seg_seq: u64, hdr_crc: u32) -> Result<Option<Summary>> {
         let off = self.seg_offset(log_id, idx)? + summary_off(self.sb.seg_size) as u64;
         let mut b = vec![0u8; BLOCK_SIZE];
         self.dev.read_at(&mut b, off)?;
-        Ok(Summary::decode(&b).ok().filter(|s| s.seg_seq == seg_seq))
+        Ok(Summary::decode(&b).ok().filter(|s| s.seg_seq == seg_seq && s.hdr_crc == hdr_crc))
     }
 }
 

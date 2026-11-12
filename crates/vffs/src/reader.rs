@@ -285,7 +285,7 @@ impl<D: BlockDev> Iterator for FrameIter<'_, D> {
             let epoch = seg.epochs[self.rec];
             self.rec += 1;
             let h = &r.hdr;
-            if matches!(h.ftype, FType::Pad | FType::Info) {
+            if h.ftype.is_meta() {
                 continue;
             }
             let payload = seg.payload(r);

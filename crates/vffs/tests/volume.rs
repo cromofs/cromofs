@@ -55,6 +55,8 @@ fn seg_header(seq: u64, idx: u32, uuid: [u8; 16]) -> SegHeader {
         seg_idx: idx,
         t_first: 0,
         epoch: 0,
+        dir_every: 0,
+        crc: 0,
         streams: vec![StreamPtrs::default()],
     }
 }

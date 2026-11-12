@@ -128,6 +128,20 @@ enum Cmd {
     },
     /// List logs: streams, clock epochs and their time ranges (builds the index).
     Ls { target: PathBuf },
+    /// Card health: Micron CMD56 wear report (Linux, native SD slot, root).
+    Health {
+        /// The card's block device, e.g. /dev/mmcblk1.
+        device: PathBuf,
+        /// Print one JSON object instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Also hex-dump the 512-byte health block.
+        #[arg(long)]
+        dump: bool,
+        /// Send the query even if the card isn't Micron's.
+        #[arg(long)]
+        force: bool,
+    },
     /// Mount the by-time tree read-only with FUSE (build with --features fuse).
     #[cfg(feature = "fuse")]
     Mount {
@@ -174,6 +188,9 @@ enum Cmd {
         /// Stop after N seconds (0: run until end of input or a signal).
         #[arg(long, default_value_t = 0)]
         duration: u64,
+        /// Check card wear (CMD56, native SD cards only) every N seconds; 0 turns it off.
+        #[arg(long, default_value_t = 3600)]
+        health_secs: u64,
     },
     /// Browse the by-time tree that `mount` serves, without FUSE: list a
     /// directory, or write a file with -o.
@@ -250,6 +267,7 @@ fn main() -> Result<()> {
             })
         }
         Cmd::Ls { target } => media::ls(&target),
+        Cmd::Health { device, json, dump, force } => cmd_health(&device, json, dump, force),
         #[cfg(feature = "fuse")]
         Cmd::Mount { target, mountpoint, refresh_secs, allow_other, options, view } => {
             let dev = FileDev::open(&target, false).with_context(|| format!("opening {}", target.display()))?;
@@ -264,7 +282,7 @@ fn main() -> Result<()> {
             vffs_fuse::mount(vffs_view::View::new(vol, view.config()), &mountpoint, opts)
                 .with_context(|| format!("mounting at {}", mountpoint.display()))
         }
-        Cmd::Record { target, input, video, audio, no_audio, commit_ms, stats_secs, stats_file, duration } => {
+        Cmd::Record { target, input, video, audio, no_audio, commit_ms, stats_secs, stats_file, duration, health_secs } => {
             let video = if video.is_empty() { vec![(1, 0), (0, 0)] } else { video };
             record::record(record::RecordArgs {
                 target: &target,
@@ -275,6 +293,7 @@ fn main() -> Result<()> {
                 stats_secs,
                 stats_file,
                 duration_s: duration,
+                health_secs,
             })
         }
         Cmd::View { target, path, long, out, view } => {
@@ -438,7 +457,7 @@ fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<(
             if scan.records.len() > limit {
                 println!("  … {} more", scan.records.len() - limit);
             }
-            match vol.read_summary(log, i, h.seg_seq)? {
+            match vol.read_summary(log, i, h.seg_seq, h.crc)? {
                 Some(s) => println!(
                     "summary: {} recs, {} RAPs, t_last {}, truncated {}",
                     s.nrecs,
@@ -615,4 +634,29 @@ fn fmt_bytes(b: u64) -> String {
         i += 1;
     }
     if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+}
+
+fn cmd_health(dev: &Path, json: bool, dump: bool, force: bool) -> Result<()> {
+    let (id, h) = vffs_health::query(dev, force).with_context(|| format!("health query on {}", dev.display()))?;
+    if json {
+        println!(
+            "{{\"device\":{:?},\"mid\":{},\"oem\":{:?},\"name\":{:?},\"date\":{:?},\"qlc_used_pct\":{},\"slc_used_pct\":{},\"level\":\"{}\"}}",
+            dev.display().to_string(), id.mid, id.oem, id.name, id.date, h.qlc_used_pct, h.slc_used_pct, h.level()
+        );
+    } else {
+        println!("card    {} {} (MID 0x{:02x}, OEM {}), made {}", dev.display(), id.name, id.mid, id.oem, id.date);
+        if let Some(au) = id.preferred_erase_size {
+            println!("AU      {} KiB (preferred erase size)", au / 1024);
+        }
+        println!("QLC     {:3} % of rated P/E cycles used (user data)", h.qlc_used_pct);
+        println!("SLC     {:3} % used (firmware, cache)", h.slc_used_pct);
+        println!("status  {} (warn at {} %, critical at {} %, read-only at 100 %)", h.level(), vffs_health::WARN_PCT, vffs_health::CRITICAL_PCT);
+    }
+    if dump {
+        for (i, row) in h.raw.chunks(16).enumerate() {
+            let hex: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("{:03}: {}", i * 16, hex.join(" "));
+        }
+    }
+    Ok(())
 }

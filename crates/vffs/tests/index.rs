@@ -65,7 +65,7 @@ impl Gen {
 }
 
 fn recorder(dev: &SimDev) -> Recorder<&SimDev> {
-    Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024 }).unwrap()
+    Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap()
 }
 
 #[test]
@@ -213,4 +213,135 @@ fn incremental_refresh_matches_build() {
         assert_eq!(via_cache, direct, "frames through the cache after step {i}");
     }
     assert!(refreshes > 100, "{refreshes}");
+}
+
+/// Counts reads, to measure index builds.
+struct Counting<'a>(&'a SimDev, std::sync::atomic::AtomicU64);
+
+impl vffs::BlockDev for Counting<'_> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn read_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read_at(buf, off)
+    }
+    fn write_at(&self, buf: &[u8], off: u64) -> std::io::Result<()> {
+        self.0.write_at(buf, off)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[test]
+fn directories_make_cold_builds_cheap() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // 1.5 laps of a 600-segment log, with a writer restart in the middle (its
+    // directories then cover only what it wrote itself).
+    let nsegs = 600;
+    let dev = setup(nsegs);
+    let cfg = WriterConfig { chunk: 16 * 1024, dir_every: 64 };
+    let mut wall = 1_700_000_000 * SEC;
+    let mut n = 0i64;
+    for part in 0..2 {
+        let mut r = Recorder::open(Volume::open(&dev).unwrap(), cfg).unwrap();
+        while r.position(0).unwrap().next_seq < [500, 900][part] {
+            n += 1;
+            wall += SEC / 30;
+            let ftype = if n % 120 == 1 { FType::Key } else { FType::Other };
+            let d = vec![n as u8; if ftype == FType::Key { 30_000 } else { 3_000 }];
+            r.append(0, &Frame { stream_id: 0, ftype, pts: n * 3000, dts: n * 3000, wall_ns: wall, data: &d }).unwrap();
+            if n % 30 == 0 {
+                r.commit().unwrap();
+            }
+        }
+        r.close().unwrap();
+    }
+    let c = Counting(&dev, Default::default());
+    let vol = Volume::open(&c).unwrap();
+    let before = c.1.load(Relaxed);
+    let fast = vffs::LogIndex::build(&vol, 0).unwrap();
+    let fast_reads = c.1.load(Relaxed) - before;
+    let probed = vffs::LogIndex::build_by_probing(&vol, 0).unwrap();
+    let probe_reads = c.1.load(Relaxed) - before - fast_reads;
+    assert_eq!(fast.entries, probed.entries);
+    assert_eq!(fast.spans, probed.spans);
+    assert!(fast.time_ranges().eq(probed.time_ranges()));
+    assert_eq!(fast.entries.len(), nsegs as usize);
+    eprintln!("cold build: {fast_reads} reads with directories, {probe_reads} probing");
+    assert!(fast_reads * 8 < probe_reads, "{fast_reads} reads with directories vs {probe_reads}");
+    common::check_reader(&vol, 0, &[0], &[], common::LIGHT, "directories");
+}
+
+#[test]
+fn directories_never_vouch_for_the_ring_tail() {
+    // A crash while the writer begins overwriting the oldest segment can
+    // leave its header torn. Directories written earlier still list it, so
+    // the oldest segments must be probed, never taken from a directory.
+    let nsegs = 40;
+    let dev = setup(nsegs);
+    let mut r = Recorder::open(Volume::open(&dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap();
+    let mut wall = 1_700_000_000 * SEC;
+    let mut n = 0i64;
+    while r.position(0).unwrap().next_seq < 3 * nsegs + 7 {
+        n += 1;
+        wall += SEC / 30;
+        let d = vec![n as u8; 4000];
+        r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: n, dts: n, wall_ns: wall, data: &d }).unwrap();
+        if n % 10 == 0 {
+            r.commit().unwrap();
+        }
+    }
+    let vol = r.close().unwrap();
+    let ix = vffs::LogIndex::build(&vol, 0).unwrap();
+    use vffs::BlockDev;
+    // An abandon chain can leave the oldest intact and tear one behind it
+    // (the first entry is always scanned anyway: it starts a span). Tear
+    // the 2nd, 4th, ... oldest, up to the abandonment limit.
+    let oldest: Vec<_> = ix.entries[..10].to_vec();
+    for k in [1, 3, 5, 7, 9] {
+        let victim = oldest[k];
+        let off = vol.seg_offset(0, victim.idx).unwrap();
+        dev.write_at(&[0x5Au8; 512], off + 512).unwrap();
+        dev.flush().unwrap();
+        let fast = vffs::LogIndex::build(&vol, 0).unwrap();
+        let probed = vffs::LogIndex::build_by_probing(&vol, 0).unwrap();
+        assert_eq!(fast.entries, probed.entries, "torn header of the #{k} oldest");
+        assert!(!fast.entries.iter().any(|e| e.seq == victim.seq), "#{k}: torn segment indexed");
+    }
+}
+
+#[test]
+fn summaries_from_a_previous_format_are_ignored() {
+    // Seqs restart at 1 in segment 0 after mkfs, so a new volume's open head
+    // segment has the same seq as the old volume's segment there, whose
+    // summary is still on disk. Found on the real card: the head's time
+    // range was cut short by the old summary's `t_last`.
+    let dev = setup(16);
+    let fill = |dev: &SimDev, until_seq: u64, t0: i64| {
+        let mut r = recorder(dev);
+        let mut n = 0i64;
+        while r.position(0).unwrap().next_seq < until_seq || r.position(0).unwrap().offset < 30_000 {
+            n += 1;
+            let d = vec![n as u8; 2000];
+            let ftype = if n % 30 == 1 { FType::Key } else { FType::Other };
+            r.append(0, &Frame { stream_id: 0, ftype, pts: n, dts: n, wall_ns: t0 + n * SEC / 30, data: &d }).unwrap();
+            if n % 15 == 0 {
+                r.commit().unwrap();
+            }
+        }
+        r.commit().unwrap();
+        drop(r); // power cut: the head segment stays open, without a summary
+    };
+    fill(&dev, 12, 1_700_000_000 * SEC);
+    let opt = MkfsOptions { seg_size: SEG, logs: vec![("x".into(), 1)], ..MkfsOptions::new([7; 16], 0) };
+    mkfs(&dev, &opt).unwrap();
+    // A later recording: the old summaries say the segments end in the past.
+    fill(&dev, 5, 1_800_000_000 * SEC);
+    let vol = Volume::open(&dev).unwrap();
+    common::check_reader(&vol, 0, &[0], &[], common::LIGHT, "after reformat");
+    let rd = LogReader::open(&vol, 0).unwrap();
+    let last = rd.index().entries.last().unwrap();
+    assert!(!last.has_summary, "the open head has no summary of its own: {last:?}");
 }
