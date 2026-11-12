@@ -205,6 +205,13 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // Rust ignores SIGPIPE, so `vffs view … | head` would panic on a closed
+    // stdout. Restore the default: exit quietly like other CLI tools.
+    #[cfg(unix)]
+    // SAFETY: called before any threads start; SIG_DFL is a valid disposition.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     match Cli::parse().cmd {
         Cmd::Mkfs { target, size, seg_size, pad, logs, discard, force, dry_run } => {
             cmd_mkfs(&target, size, seg_size, pad, logs, discard, force, dry_run)
