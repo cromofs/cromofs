@@ -208,6 +208,17 @@ producers ──append(stream, ftype, pts, dts, wall_ns, bytes)──▶ LogWrit
 - **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Producers hand frames over through a bounded channel. If the channel fills, the producer is told (it may drop or block); VFFS never silently drops frames.
 - **Power-fail hook (optional)**: `power_fail()` stops new device writes immediately, makes one best-effort commit within a deadline, then refuses further writes.
 
+### Recorder (`vffs record`, M4)
+
+A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream on stdin or a FIFO (ffmpeg or an encoder's TS output); `vffs-media::ts` demuxes it (PAT/PMT, PES with 33-bit PTS/DTS unwrapped). Video elementary streams map to logs in input order (default: the first to `main`, the second to `sub`); AAC goes to log 0.
+
+- **Timestamps** are the encoder's pts/dts. **Wall time** follows the encoder clock from one anchor `(dts, system time)` shared by all streams, so it is smooth and A/V-consistent; when arrival drifts more than 2 s from the prediction (a clock step, a stalled encoder), the anchor resets, and a step back becomes a new clock epoch (§8).
+- **Ordering**: the TS muxer interleaves streams only roughly, so frames wait in a 1.5 s reorder buffer and reach each log in wall-time order. Later stragglers are clamped and counted (`late`).
+- **Commits** every `--commit-ms` (1 s) and after each keyframe. SIGINT/SIGTERM or end of input drains the buffer, commits and closes.
+- **Metrics**: every `--stats-secs`, a line on stderr and a JSON object to `--stats-file`: frames, bytes, write rate, host WAF, commits, flush latency p50/p99/max, resyncs, late frames, TS drops.
+
+`scripts/e2e-record.sh` replays a two-tier + AAC TS in real time into `vffs record` and checks every frame and audio packet bit-exact with the encoder's timing; `scripts/soak.sh` runs a long CBR feed with a monitor reading the live volume.
+
 ## 6. Commit and durability
 
 - The card has a volatile write cache (A2), so data is durable only after `flush()`. On Linux, `flush()` = `fdatasync()` on the block device, which becomes REQ_PREFLUSH and then an SD cache flush. To verify on target kernels: whether the kernel enables the SD cache at all. If it doesn't, writes are durable on completion and flush is a no-op, which is also correct.
@@ -387,7 +398,7 @@ crates/
   vffs-view     clips (fMP4 laid out once, bytes synthesized on demand), by-time tree, audio placement
   vffs-fuse     read-only FUSE mount of the tree (Linux: pure Rust; macOS: macFUSE); not a default member
   vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export, view; mount (feature `fuse`); verify (fsck) later
-  vffs-capi     C API via cbindgen
+  vffs-capi     C API (cbindgen header include/vffs.h; lib vffs_capi, static and shared): recorder, clips by time
   vffs-health   CMD56 (Linux)
 ```
 
@@ -405,7 +416,7 @@ trait BlockDev {
 
 Implementations:
 - **`FileDev`**: an image file (`fsync`; `F_FULLFSYNC` on macOS).
-- **`RawDev`**: on Linux, a block device with `O_DIRECT` (M4). On macOS, `FileDev` already handles `/dev/rdiskN`: size via `DKIOCGETBLOCKCOUNT`, `F_NOCACHE`, and flush via `DKIOCSYNCHRONIZE`, because `fsync`/`F_FULLFSYNC` return ENOTTY on raw nodes.
+- **Raw devices** (`FileDev`): on Linux, block devices open `O_DIRECT`; buffers not 4 KiB-aligned go through an aligned bounce buffer (offsets and lengths are already 4 KiB units), and flush is `fdatasync`, which the block layer turns into a cache flush only if the device reports a volatile write cache (`/sys/block/X/queue/write_cache`). Through a USB SD reader (`usb-storage`) the test card reports `write through`: no flush command is sent (measured flush latency ~0), so durability rests on the reader and card writing through, which only a power-cut rig can confirm. On macOS, `/dev/rdiskN`: size via `DKIOCGETBLOCKCOUNT`, `F_NOCACHE`, and flush via `DKIOCSYNCHRONIZE`, because `fsync`/`F_FULLFSYNC` return ENOTTY on raw nodes.
 - **`SimDev`**: the simulated device for tests.
 
 ### SimDev crash model
@@ -436,7 +447,7 @@ Optional fault modes:
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (fMP4) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
 | M3 ✅ | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works (`scripts/e2e-media.sh` on macOS/macFUSE: mounted files identical to `vffs view`, bit-exact frames and audio, frame-accurate seek; tree also checked on the test card through `vffs view`). Not yet: interactive VLC, a Linux mount, the card through the mount |
-| M4 | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics |
+| M4 ◐ | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader), `vffs-capi` (Rust tests; C and C++ smoke builds on macOS and Linux). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. Not yet: `vffs-health` (needs a native SD host for CMD56) |
 | Later | More codecs in `vffs-media`, `ingest` and the fMP4 writer: Opus audio (`Opus` sample entry + `dOps`, 48 kHz timebase, pre-skip from OpusHead) and VP8/VP9/AV1/AV2 video (`vp08`/`vp09` + `vpcC`, `av01` + `av1C`; AV2 fourcc and config box once its MP4 binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and plays from the export |
 
 ## 12. Open questions
@@ -447,7 +458,7 @@ Optional fault modes:
   - `ingest` invents timestamps from `--fps` (Annex B has none). Take real ones instead: from the recorder daemon (M4), or from a container or an ffprobe timestamp list.
   - an end-to-end test with real VFR / drifting media (needs timestamped ingest).
 - **FUSE mount**: tested on macOS (macFUSE 5.5, kernel backend) with an image. Still to check: a Linux mount (pure-Rust `fuser`), the card through the mount, kernel read sizes and readahead, and players or file managers that `stat` whole directories (each `stat` lays out a file).
-- **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). A recorder daemon gets real pts/dts from the encoder, and the format supports reordering (`dts_delta`).
+- **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). `vffs record` takes real pts/dts from a TS feed; B-frames (pts ≠ dts) are stored as given (`dts_delta`) but not yet tested end to end.
 - **Index build time** on large cards (§7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.

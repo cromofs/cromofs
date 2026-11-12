@@ -34,11 +34,16 @@ vffs ls vol.img                                        # streams, clock epochs, 
 vffs export vol.img --at 2026-11-10T12:00:10Z --duration 30 -o clip.mp4
 vffs export vol.img --at end-60 -o last-minute.mp4     # also: start, start+S; --epoch N
 
+# Live recording from an MPEG-TS feed (encoder timestamps; two video tiers + AAC)
+ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | vffs record /dev/sdX --stats-file stats.jsonl
+
 # The by-time tree: one fMP4 per minute, /<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4 (UTC)
 vffs view vol.img /main/2026-11-10/12                  # list (-l: sizes)
 vffs view vol.img /main/2026-11-10/12/12-00-00.mp4 -o clip.mp4
 vffs mount vol.img /mnt/vffs                           # same tree via FUSE (--features fuse); umount to stop
 ```
+
+C API: `cargo build --release -p vffs-capi` builds `libvffs_capi.a` / `.so` with the header `crates/vffs-capi/include/vffs.h` (recording: open, set_stream, append, commit, close; playback: ranges, clip by time, size, read any byte range). Example: `crates/vffs-capi/examples/smoke.c` (link with `-lpthread -ldl -lm` on Linux).
 
 Options: `--seg-size` (match the card's allocation unit, default 4M), `--log NAME:WEIGHT` (repeatable; default `sub:41 main:59`), `--discard`.
 

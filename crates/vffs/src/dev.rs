@@ -58,31 +58,50 @@ impl<D: BlockDev + ?Sized> BlockDev for &D {
 
 /// An image file or a raw device node.
 ///
-/// Raw devices: on macOS use `/dev/rdiskN` (opened with `F_NOCACHE`). Linux
-/// `O_DIRECT` support (aligned buffers) arrives with `RawDev` in M4; until
-/// then Linux block devices go through the page cache, flushed by `fdatasync`.
+/// Raw devices bypass the page cache: on macOS `/dev/rdiskN` with
+/// `F_NOCACHE`; on Linux block devices are opened `O_DIRECT`, and buffers
+/// that are not 4 KiB-aligned go through an aligned bounce buffer.
 pub struct FileDev {
     file: File,
     size: u64,
     is_device: bool,
+    direct: bool,
 }
+
+/// Alignment for `O_DIRECT` buffers, offsets and lengths (≥ any logical
+/// block size in use; VFFS I/O is in 4 KiB units).
+const DIRECT_ALIGN: usize = 4096;
 
 impl FileDev {
     pub fn open(path: impl AsRef<Path>, writable: bool) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(writable).open(path)?;
+        let path = path.as_ref();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(writable);
+        let direct = cfg!(target_os = "linux") && path_is_block_device(path);
+        #[cfg(target_os = "linux")]
+        if direct {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_DIRECT);
+        }
+        let file = opts.open(path)?;
         let is_device = is_device(&file)?;
         let size = if is_device { device_size(&file)? } else { file.metadata()?.len() };
         if is_device {
             set_nocache(&file);
         }
-        Ok(FileDev { file, size, is_device })
+        Ok(FileDev { file, size, is_device, direct })
+    }
+
+    /// Opened with `O_DIRECT` (Linux block device).
+    pub fn is_direct(&self) -> bool {
+        self.direct
     }
 
     /// Create (or truncate) an image file of `size` bytes.
     pub fn create_image(path: impl AsRef<Path>, size: u64) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
         file.set_len(size)?;
-        Ok(FileDev { file, size, is_device: false })
+        Ok(FileDev { file, size, is_device: false, direct: false })
     }
 
     pub fn is_device(&self) -> bool {
@@ -97,16 +116,94 @@ impl BlockDev for FileDev {
 
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         check_range(off, buf.len(), self.size)?;
+        if self.direct && !aligned(buf.as_ptr(), buf.len(), off) {
+            return direct_read(&self.file, buf, off, self.size);
+        }
         file_ext::read_exact_at(&self.file, buf, off)
     }
 
     fn write_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
         check_range(off, buf.len(), self.size)?;
+        if self.direct && !aligned(buf.as_ptr(), buf.len(), off) {
+            return direct_write(&self.file, buf, off);
+        }
         file_ext::write_all_at(&self.file, buf, off)
     }
 
     fn flush(&self) -> io::Result<()> {
         full_sync(&self.file, self.is_device)
+    }
+}
+
+fn aligned(p: *const u8, len: usize, off: u64) -> bool {
+    (p as usize) % DIRECT_ALIGN == 0 && len % DIRECT_ALIGN == 0 && off % DIRECT_ALIGN as u64 == 0
+}
+
+/// A zeroed, `DIRECT_ALIGN`-aligned buffer.
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    fn new(len: usize) -> Self {
+        let layout = std::alloc::Layout::from_size_align(len.max(DIRECT_ALIGN), DIRECT_ALIGN).unwrap();
+        // SAFETY: non-zero size; checked for null below.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        AlignedBuf { ptr, layout }
+    }
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is valid for layout.size() bytes and uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout in `new`.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) }
+    }
+}
+
+/// Read through an aligned bounce buffer covering the aligned superset of the range.
+fn direct_read(f: &File, buf: &mut [u8], off: u64, size: u64) -> io::Result<()> {
+    let a = DIRECT_ALIGN as u64;
+    let start = off / a * a;
+    let end = (off + buf.len() as u64).div_ceil(a) * a;
+    if end > size {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned read past the last aligned block"));
+    }
+    let mut b = AlignedBuf::new((end - start) as usize);
+    file_ext::read_exact_at(f, b.as_mut(), start)?;
+    let s = (off - start) as usize;
+    buf.copy_from_slice(&b.as_mut()[s..s + buf.len()]);
+    Ok(())
+}
+
+/// Write through an aligned bounce buffer. Offset and length must already be
+/// aligned (VFFS writes whole 4 KiB units); only the memory may not be.
+fn direct_write(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
+    if off % DIRECT_ALIGN as u64 != 0 || buf.len() % DIRECT_ALIGN != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "O_DIRECT write not 4 KiB-aligned"));
+    }
+    let mut b = AlignedBuf::new(buf.len());
+    b.as_mut()[..buf.len()].copy_from_slice(buf);
+    file_ext::write_all_at(f, &b.as_mut()[..buf.len()], off)
+}
+
+fn path_is_block_device(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(p).is_ok_and(|m| m.file_type().is_block_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        false
     }
 }
 
