@@ -5,7 +5,7 @@ A log-structured filesystem for continuous video recording (CVR) on microSD and 
 - Design and on-disk format: [`DESIGN.md`](DESIGN.md)
 - Project site: [`site/index.html`](site/index.html)
 
-**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and fragmented-MP4 export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. M3 (a by-time tree of fMP4 files synthesized on demand, served by `vffs view` or a read-only FUSE mount) is done. M4 is nearly done: raw-device I/O on Linux, a recorder daemon (`vffs record`; a 24 h soak passed on the test card), the C API, card health (`vffs health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
+**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and fragmented-MP4 export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. M3 (a by-time tree of fMP4 files synthesized on demand, served by `vffs view` or a read-only FUSE mount) is done. M4 is done: raw-device I/O on Linux, a recorder daemon (`vffs record`; a 24 h soak passed on the test card), the C API, card health (`vffs health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
 
 ## Build
 
