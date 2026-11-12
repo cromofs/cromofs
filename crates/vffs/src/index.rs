@@ -43,6 +43,8 @@ pub struct SegEntry {
     /// Its RAP table is complete and the segment lies in a single epoch, so
     /// RAP lookups can use it without scanning.
     pub summary_usable: bool,
+    /// The header's CRC (summaries are bound to it).
+    pub hdr_crc: u32,
 }
 
 /// A maximal run of the index in one clock epoch. Inside a span `t_key` never
@@ -141,7 +143,8 @@ impl LogIndex {
                     epoch_last: e.epoch_last,
                     truncated: e.sum_flags & sflags::TRUNCATED != 0,
                 });
-                ix.push_facts(vol, idx, &SegFacts { seq, epoch: e.epoch, t_first: e.t_first, summary });
+                let f = SegFacts { seq, epoch: e.epoch, t_first: e.t_first, hdr_crc: e.hdr_crc, summary };
+                ix.push_facts(vol, idx, &f);
                 continue;
             }
             let hdr = match hdrs.remove(&seq) {
@@ -161,12 +164,8 @@ impl LogIndex {
 
     /// Index one segment after the existing entries.
     fn push<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, hdr: &SegHeader) {
-        let summary = vol.read_summary(self.log_id, idx, hdr.seg_seq).ok().flatten().map(|s| SumFacts {
-            t_last: s.t_last,
-            epoch_last: s.epoch_last,
-            truncated: s.is_truncated(),
-        });
-        self.push_facts(vol, idx, &SegFacts { seq: hdr.seg_seq, epoch: hdr.epoch, t_first: hdr.t_first, summary });
+        let f = seg_facts(vol, self.log_id, idx, hdr);
+        self.push_facts(vol, idx, &f);
     }
 
     fn push_facts<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, f: &SegFacts) {
@@ -310,8 +309,18 @@ struct SegFacts {
     /// Header `epoch` and `t_first`.
     epoch: u32,
     t_first: i64,
-    /// From a valid summary for `seq`, if there is one.
+    hdr_crc: u32,
+    /// From a valid summary for this header, if there is one.
     summary: Option<SumFacts>,
+}
+
+fn seg_facts<D: BlockDev>(vol: &Volume<D>, log_id: u16, idx: u32, hdr: &SegHeader) -> SegFacts {
+    let summary = vol.read_summary(log_id, idx, hdr.seg_seq, hdr.crc).ok().flatten().map(|s| SumFacts {
+        t_last: s.t_last,
+        epoch_last: s.epoch_last,
+        truncated: s.is_truncated(),
+    });
+    SegFacts { seq: hdr.seg_seq, epoch: hdr.epoch, t_first: hdr.t_first, hdr_crc: hdr.crc, summary }
 }
 
 struct SumFacts {
@@ -330,12 +339,7 @@ fn index_segment<D: BlockDev>(
     hdr: &SegHeader,
     starts_span: impl Fn(u32) -> bool,
 ) -> Option<(SegEntry, Vec<TimeRange>)> {
-    let summary = vol.read_summary(log_id, idx, hdr.seg_seq).ok().flatten().map(|s| SumFacts {
-        t_last: s.t_last,
-        epoch_last: s.epoch_last,
-        truncated: s.is_truncated(),
-    });
-    index_facts(vol, log_id, idx, &SegFacts { seq: hdr.seg_seq, epoch: hdr.epoch, t_first: hdr.t_first, summary }, starts_span)
+    index_facts(vol, log_id, idx, &seg_facts(vol, log_id, idx, hdr), starts_span)
 }
 
 fn index_facts<D: BlockDev>(
@@ -364,6 +368,7 @@ fn index_facts<D: BlockDev>(
                 t_last: s.t_last,
                 has_summary: true,
                 summary_usable: !s.truncated,
+                hdr_crc: f.hdr_crc,
             }
         }
         _ => {
@@ -388,6 +393,7 @@ fn index_facts<D: BlockDev>(
                 has_summary: f.summary.is_some(),
                 // Summary RAPs carry no epoch; scan multi-epoch segments.
                 summary_usable: false,
+                hdr_crc: f.hdr_crc,
             }
         }
     };
@@ -469,7 +475,7 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
             epoch,
         };
         if e.summary_usable {
-            if let Ok(Some(s)) = self.vol.read_summary(log, e.idx, e.seq) {
+            if let Ok(Some(s)) = self.vol.read_summary(log, e.idx, e.seq, e.hdr_crc) {
                 return s.raps.iter().map(|r| mk(r, e.epoch)).collect();
             }
         }

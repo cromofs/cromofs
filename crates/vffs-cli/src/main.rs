@@ -457,7 +457,7 @@ fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<(
             if scan.records.len() > limit {
                 println!("  … {} more", scan.records.len() - limit);
             }
-            match vol.read_summary(log, i, h.seg_seq)? {
+            match vol.read_summary(log, i, h.seg_seq, h.crc)? {
                 Some(s) => println!(
                     "summary: {} recs, {} RAPs, t_last {}, truncated {}",
                     s.nrecs,

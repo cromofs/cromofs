@@ -287,12 +287,14 @@ impl<D: BlockDev> Volume<D> {
         Ok(Some((hdr, entries)))
     }
 
-    /// Read and decode a segment's summary, if valid for `seg_seq`.
-    pub fn read_summary(&self, log_id: u16, idx: u32, seg_seq: u64) -> Result<Option<Summary>> {
+    /// Read and decode a segment's summary, if it belongs to the header with
+    /// `seg_seq` and CRC `hdr_crc` (a summary from a previous format or lap
+    /// with the same seq doesn't).
+    pub fn read_summary(&self, log_id: u16, idx: u32, seg_seq: u64, hdr_crc: u32) -> Result<Option<Summary>> {
         let off = self.seg_offset(log_id, idx)? + summary_off(self.sb.seg_size) as u64;
         let mut b = vec![0u8; BLOCK_SIZE];
         self.dev.read_at(&mut b, off)?;
-        Ok(Summary::decode(&b).ok().filter(|s| s.seg_seq == seg_seq))
+        Ok(Summary::decode(&b).ok().filter(|s| s.seg_seq == seg_seq && s.hdr_crc == hdr_crc))
     }
 }
 

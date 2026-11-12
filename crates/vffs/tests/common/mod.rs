@@ -127,7 +127,7 @@ pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, streams: &[u8], extr
             if g != w {
                 if let Some(r) = g.first() {
                     let e = ix.entries.iter().find(|e| e.seq == r.pos.seg_seq).unwrap();
-                    eprintln!("entry {e:?}\nsummary {:?}", vol.read_summary(log, e.idx, e.seq));
+                    eprintln!("entry {e:?}\nsummary {:?}", vol.read_summary(log, e.idx, e.seq, e.hdr_crc));
                     let seg = vol.read_segment(log, e.idx).unwrap();
                     let sc = scan_segment(&seg, e.seq);
                     eprintln!("scan end {} stop {:?} nrec {}", sc.end, sc.stop, sc.records.len());

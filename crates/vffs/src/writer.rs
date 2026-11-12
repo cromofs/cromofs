@@ -160,9 +160,11 @@ struct OpenSeg {
     prev_len: u32,
     prev_crc: u32,
     raps: Vec<RapEntry>,
-    /// The header's `epoch` and `t_first`, for this segment's directory entry.
+    /// The header's `epoch`, `t_first` and CRC, for the summary and the
+    /// directory entry.
     hdr_epoch: u32,
     hdr_t_first: i64,
+    hdr_crc: u32,
 }
 
 pub(crate) struct LogWriter {
@@ -259,7 +261,7 @@ impl LogWriter {
             w.recover_streams_from(vol, (idx + w.nsegs - 1) % w.nsegs, hdr.seg_seq - 1);
         }
 
-        let complete = scan.end == w.data_end && vol.read_summary(log_id, idx, hdr.seg_seq)?.is_some();
+        let complete = scan.end == w.data_end && vol.read_summary(log_id, idx, hdr.seg_seq, hdr.crc)?.is_some();
         w.seed_dir(vol, idx, hdr.seg_seq, complete);
         if complete {
             return Ok(w);
@@ -294,6 +296,7 @@ impl LogWriter {
             raps,
             hdr_epoch: hdr.epoch,
             hdr_t_first: hdr.t_first,
+            hdr_crc: hdr.crc,
         });
         Ok(w)
     }
@@ -315,7 +318,7 @@ impl LogWriter {
             if h.seg_seq != seq {
                 continue;
             }
-            if let Ok(Some(sm)) = vol.read_summary(self.log_id, idx, seq) {
+            if let Ok(Some(sm)) = vol.read_summary(self.log_id, idx, seq, h.crc) {
                 self.dir_push(DirEntry {
                     seg_idx: idx,
                     seg_seq: seq,
@@ -324,6 +327,7 @@ impl LogWriter {
                     t_last: sm.t_last,
                     epoch_last: sm.epoch_last,
                     sum_flags: sm.flags,
+                    hdr_crc: h.crc,
                 });
             }
         }
@@ -462,6 +466,7 @@ impl LogWriter {
             t_first: self.clock.t_key,
             epoch: self.clock.epoch,
             dir_every: self.dir_every,
+            crc: 0,
             streams: self.ptrs.clone(),
         };
         let block = hdr.encode()?;
@@ -477,6 +482,7 @@ impl LogWriter {
             raps: Vec::new(),
             hdr_epoch: hdr.epoch,
             hdr_t_first: hdr.t_first,
+            hdr_crc: hdr_crc_of(&block[..]),
         });
         // Header barrier (§6): write the header block alone and flush before
         // any data goes into the segment. Otherwise a crash could keep new
@@ -590,9 +596,11 @@ impl LogWriter {
             t_last: t_key,
             epoch_last: epoch,
             sum_flags: if seg.raps.len() > MAX_RAPS { sflags::TRUNCATED } else { 0 },
+            hdr_crc: seg.hdr_crc,
         };
         let summary = Summary {
             seg_seq: seg.seq,
+            hdr_crc: seg.hdr_crc,
             t_last: t_key,
             nrecs: seg.rec_idx,
             flags: 0,

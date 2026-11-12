@@ -367,6 +367,9 @@ pub struct SegHeader {
     /// The writer puts a directory record (§7.5) in every segment whose
     /// `seg_seq` is a multiple of this; 0 = none.
     pub dir_every: u16,
+    /// CRC of the encoded block: set by `decode`, ignored by `encode` (the
+    /// encoded block carries its own, `hdr_crc_of`).
+    pub crc: u32,
     /// Index = stream id; length ≤ `MAX_STREAMS`.
     pub streams: Vec<StreamPtrs>,
 }
@@ -423,6 +426,7 @@ impl SegHeader {
             t_first: raw.t_first.get(),
             epoch: raw.epoch.get(),
             dir_every: raw.dir_every.get(),
+            crc: raw.crc.get(),
             streams: raw.streams[..n]
                 .iter()
                 .map(|s| StreamPtrs { last_kf: s.last_kf.to_opt(), last_rap: s.last_rap.to_opt() })
@@ -821,7 +825,7 @@ struct SummaryRaw {
     nraps: U16,
     flags: U16,
     epoch_last: U32,
-    rsvd: U32,
+    hdr_crc: U32,
 }
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
@@ -856,6 +860,11 @@ pub struct RapEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
     pub seg_seq: u64,
+    /// CRC of the segment header this summary belongs to. It binds the
+    /// summary to that header (volume, seq, position, `t_first`): after a
+    /// reformat, segments get the same seqs at the same positions, and a
+    /// stale summary must not match a new header with the same `seg_seq`.
+    pub hdr_crc: u32,
     pub t_last: i64,
     pub nrecs: u32,
     pub flags: u16,
@@ -887,7 +896,7 @@ impl Summary {
             nraps: (n as u16).into(),
             flags: flags.into(),
             epoch_last: self.epoch_last.into(),
-            rsvd: 0.into(),
+            hdr_crc: self.hdr_crc.into(),
         };
         let mut b = new_block();
         let hs = size_of::<SummaryRaw>();
@@ -935,6 +944,7 @@ impl Summary {
         }
         Ok(Summary {
             seg_seq: raw.seg_seq.get(),
+            hdr_crc: raw.hdr_crc.get(),
             t_last: raw.t_last.get(),
             nrecs: raw.nrecs.get(),
             flags: raw.flags.get(),
@@ -963,6 +973,8 @@ pub struct DirEntry {
     pub t_last: i64,
     pub epoch_last: u32,
     pub sum_flags: u16,
+    /// The segment header's CRC (as its summary records it).
+    pub hdr_crc: u32,
 }
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
@@ -976,6 +988,8 @@ struct DirEntryRaw {
     epoch_last: U32,
     sum_flags: U16,
     rsvd: U16,
+    hdr_crc: U32,
+    rsvd2: U32,
 }
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
@@ -985,7 +999,7 @@ struct DirHdrRaw {
     rsvd: U32,
 }
 
-const _: () = assert!(size_of::<DirEntryRaw>() == 40);
+const _: () = assert!(size_of::<DirEntryRaw>() == 48);
 pub const DIR_ENTRY_SIZE: usize = size_of::<DirEntryRaw>();
 /// Most entries in one directory record (so `dir_every` ≤ this).
 pub const MAX_DIR_ENTRIES: usize = 256;
@@ -1012,6 +1026,8 @@ pub fn encode_dir(entries: &[DirEntry]) -> Result<Vec<u8>> {
             epoch_last: U32::new(e.epoch_last),
             sum_flags: U16::new(e.sum_flags),
             rsvd: U16::new(0),
+            hdr_crc: U32::new(e.hdr_crc),
+            rsvd2: U32::new(0),
         };
         out.extend_from_slice(r.as_bytes());
     }
@@ -1037,6 +1053,7 @@ pub fn decode_dir(b: &[u8]) -> Result<Vec<DirEntry>> {
             t_last: r.t_last.get(),
             epoch_last: r.epoch_last.get(),
             sum_flags: r.sum_flags.get(),
+            hdr_crc: r.hdr_crc.get(),
         };
         if e.seg_seq == 0 || out.last().is_some_and(|p| p.seg_seq >= e.seg_seq) {
             return Err(FormatError::Invalid("dir order"));

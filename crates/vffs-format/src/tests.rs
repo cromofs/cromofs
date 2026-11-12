@@ -58,10 +58,11 @@ fn seg_header_roundtrip() {
         t_first: 1_700_000_000_000_000_000,
         epoch: 2,
         dir_every: 128,
+        crc: 0,
         streams: vec![StreamPtrs { last_kf: Some(p), last_rap: Some(p) }, StreamPtrs::default()],
     };
     let b = h.encode().unwrap();
-    assert_eq!(SegHeader::decode(&b[..]).unwrap(), h);
+    assert_eq!(SegHeader::decode(&b[..]).unwrap(), SegHeader { crc: hdr_crc_of(&b[..]), ..h });
 }
 
 fn sample_rec() -> RecordHeader {
@@ -139,7 +140,7 @@ fn fragment_flags_validated() {
 fn summary_roundtrip_and_truncation() {
     let rap =
         |i: u32| RapEntry { offset: 4096 + i * 64, stream_id: 0, ftype: FType::SeekP, pts: i as i64, t_key: i as i64 };
-    let s = Summary { seg_seq: 8, t_last: 99, nrecs: 10, flags: 0, epoch_last: 0, raps: (0..5).map(rap).collect() };
+    let s = Summary { seg_seq: 8, hdr_crc: 0xdead_beef, t_last: 99, nrecs: 10, flags: 0, epoch_last: 0, raps: (0..5).map(rap).collect() };
     assert_eq!(Summary::decode(&s.encode().unwrap()[..]).unwrap(), s);
 
     let big = Summary { raps: (0..(MAX_RAPS as u32 + 10)).map(rap).collect(), ..s };
@@ -227,6 +228,7 @@ fn dir_roundtrip_and_validation() {
         t_last: seq as i64 * 1000 + 999,
         epoch_last: 1,
         sum_flags: 0,
+        hdr_crc: seq as u32 ^ 0x5555,
     };
     let v: Vec<DirEntry> = (10..140).map(e).collect();
     let b = encode_dir(&v).unwrap();

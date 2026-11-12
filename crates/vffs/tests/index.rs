@@ -311,3 +311,37 @@ fn directories_never_vouch_for_the_ring_tail() {
         assert!(!fast.entries.iter().any(|e| e.seq == victim.seq), "#{k}: torn segment indexed");
     }
 }
+
+#[test]
+fn summaries_from_a_previous_format_are_ignored() {
+    // Seqs restart at 1 in segment 0 after mkfs, so a new volume's open head
+    // segment has the same seq as the old volume's segment there, whose
+    // summary is still on disk. Found on the real card: the head's time
+    // range was cut short by the old summary's `t_last`.
+    let dev = setup(16);
+    let fill = |dev: &SimDev, until_seq: u64, t0: i64| {
+        let mut r = recorder(dev);
+        let mut n = 0i64;
+        while r.position(0).unwrap().next_seq < until_seq || r.position(0).unwrap().offset < 30_000 {
+            n += 1;
+            let d = vec![n as u8; 2000];
+            let ftype = if n % 30 == 1 { FType::Key } else { FType::Other };
+            r.append(0, &Frame { stream_id: 0, ftype, pts: n, dts: n, wall_ns: t0 + n * SEC / 30, data: &d }).unwrap();
+            if n % 15 == 0 {
+                r.commit().unwrap();
+            }
+        }
+        r.commit().unwrap();
+        drop(r); // power cut: the head segment stays open, without a summary
+    };
+    fill(&dev, 12, 1_700_000_000 * SEC);
+    let opt = MkfsOptions { seg_size: SEG, logs: vec![("x".into(), 1)], ..MkfsOptions::new([7; 16], 0) };
+    mkfs(&dev, &opt).unwrap();
+    // A later recording: the old summaries say the segments end in the past.
+    fill(&dev, 5, 1_800_000_000 * SEC);
+    let vol = Volume::open(&dev).unwrap();
+    common::check_reader(&vol, 0, &[0], &[], common::LIGHT, "after reformat");
+    let rd = LogReader::open(&vol, 0).unwrap();
+    let last = rd.index().entries.last().unwrap();
+    assert!(!last.has_summary, "the open head has no summary of its own: {last:?}");
+}

@@ -153,7 +153,7 @@ The record header is 64 bytes:
 | 28 | nraps | u16 |
 | 30 | flags | u16 (`TRUNCATED`) |
 | 32 | epoch_last | u32 |
-| 36 | rsvd | u32 |
+| 36 | hdr_crc | u32 | CRC of this segment's header. Binds the summary to it: after a reformat, seqs restart at 1 in segment 0, so a stale summary from the previous volume has the right `seg_seq` at the right position |
 | 40 | raps[] | 24 B each: `offset u32, stream_id u8, ftype u8, rsvd u16, pts i64, t_key i64` (≤ 168 entries) |
 
 The RAP table lists every `KEY` and `SEEK_P`; audio isn't indexed. If the table overflows, it is truncated and readers scan. A segment whose summary is missing or invalid (the head segment, or a torn one) is scanned.
@@ -279,6 +279,8 @@ Buffered, not yet written data for the abandoned segment is dropped (`dropped_by
 
 **Live window:** the writer always advances segment index and `seg_seq` together, including on abandonment. A log of n segments therefore holds live seqs only in `(head_seq − n, head_seq]`. Readers ignore headers older than that: such a segment's overwrite was lost in a crash, and its remaining content was already reclaimed. Without this rule, reclaimed frames could reappear depending on where the ring walk starts.
 
+A summary is valid only for the header whose CRC it carries (§3.3). Found on the card: after a reformat, the open head segment showed the old volume's summary, because it had the same `seg_seq` at the same position, and its time range was cut short.
+
 Readers treat non-`CUR` or out-of-sequence segments as holes. Because `seg_seq` isn't tied to position, skipping is safe; the verification scan in §7.2 step 3 tolerates abandoned segments that still carry stale headers, up to K in a row. A write-protect error (the card is worn out, §10) is different: it puts the volume into read-only mode.
 
 ### 7.4 Background index build
@@ -299,7 +301,7 @@ The last rule exists because `t_first` is only a **lower bound** on the first re
 
 ### 7.5 Directories
 
-Every `dir_every`-th segment (default 128, `seg_seq % dir_every == 0`) starts with a **DIR** record at 4 KiB, before its INFO records. It lists the earlier segments of the log: for each one, the header fields and summary fields the index uses (`seg_idx`, `seg_seq`, `epoch`, `t_first`; `t_last`, `epoch_last`, summary flags). That's 40 bytes per entry, so a 128-entry record is 5 KiB, one per 512 MiB of 4 MiB segments, and adds about 0.001% to the host WAF.
+Every `dir_every`-th segment (default 128, `seg_seq % dir_every == 0`) starts with a **DIR** record at 4 KiB, before its INFO records. It lists the earlier segments of the log: for each one, the header fields and summary fields the index uses (`seg_idx`, `seg_seq`, header CRC, `epoch`, `t_first`; `t_last`, `epoch_last`, summary flags). That's 48 bytes per entry, so a 128-entry record is 6 KiB, one per 512 MiB of 4 MiB segments, and adds about 0.001% to the host WAF.
 
 - **What a directory lists.** It lists only closed segments whose summary write succeeded, at most `dir_every` of them, oldest first. The record is emitted right after the segment's header-barrier flush (§6), so everything it describes is durable before it is written. After a restart the writer seeds the list by reading the headers and summaries of the segments before the head: at most `dir_every` probes, about 75 ms on the card. Without that, the segments written before a restart would have to be probed one by one.
 - **Cold build** (`LogIndex::build` when the head has `dir_every > 0`):
