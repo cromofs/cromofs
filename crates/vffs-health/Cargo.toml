@@ -1,0 +1,13 @@
+[package]
+name = "vffs-health"
+description = "SD card health (Micron CMD56 HEALTH STATUS) for VFFS recorders. The query needs Linux (MMC_IOC_CMD on /dev/mmcblkN); parsing is portable."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

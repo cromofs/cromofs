@@ -14,11 +14,13 @@
 
 use std::sync::Arc;
 
-use vffs_format::{FType, RapEntry, SegHeader, StreamInfo};
+use std::collections::HashMap;
+
+use vffs_format::{DirEntry, FType, RapEntry, SegHeader, StreamInfo, sflags};
 
 use crate::dev::BlockDev;
 use crate::reader::{FrameIter, LoadedSeg, LogFrame, Pos, SegCache, live_segments, load_cached, load_segment};
-use crate::recover::find_head;
+use crate::recover::{VERIFY_WINDOW, find_head};
 use crate::volume::{Result, SegProbe, Volume};
 
 /// `(epoch, first t_key, last t_key)` of a segment's records in one epoch.
@@ -82,8 +84,19 @@ pub struct LogIndex {
 }
 
 impl LogIndex {
-    /// Build from headers and summaries; scan segments the summary can't describe.
+    /// Build from headers and summaries; scan segments the summary can't
+    /// describe. Where the writer left directories (§7.5), take headers and
+    /// summaries from them instead of reading each segment's.
     pub fn build<D: BlockDev>(vol: &Volume<D>, log_id: u16) -> Result<Self> {
+        let head = find_head(vol, log_id)?;
+        match head {
+            Some(h) if h.hdr.dir_every > 0 => Self::build_from_dirs(vol, log_id, h.idx, &h.hdr),
+            _ => Self::build_by_probing(vol, log_id),
+        }
+    }
+
+    /// Build by reading every live segment's header and summary.
+    pub fn build_by_probing<D: BlockDev>(vol: &Volume<D>, log_id: u16) -> Result<Self> {
         let mut ix = LogIndex { log_id, ..Default::default() };
         for (idx, hdr) in live_segments(vol, log_id)? {
             ix.push(vol, idx, &hdr);
@@ -91,10 +104,74 @@ impl LogIndex {
         Ok(ix)
     }
 
+    /// Same result as [`build_by_probing`](Self::build_by_probing), reading
+    /// one directory per `dir_every` segments. The writer advances segment
+    /// index and `seg_seq` together (§7.3), so live seq `s` lives at a known
+    /// index. Segments no directory lists are probed: those after the last
+    /// directory, those written while directories were off or before a
+    /// writer restart, the directory segments themselves, and the oldest few,
+    /// which the writer may have begun overwriting when it crashed.
+    fn build_from_dirs<D: BlockDev>(vol: &Volume<D>, log_id: u16, head_idx: u32, head: &SegHeader) -> Result<Self> {
+        let mut ix = LogIndex { log_id, ..Default::default() };
+        let n = vol.log(log_id)?.nsegs as u64;
+        let head_seq = head.seg_seq;
+        let every = head.dir_every as u64;
+        let oldest = head_seq.saturating_sub(n - 1).max(1);
+        let idx_of = |seq: u64| ((head_idx as u64 + n - (head_seq - seq) % n) % n) as u32;
+        let trust_from = oldest + DIR_UNTRUSTED_OLDEST;
+        let mut listed: HashMap<u64, DirEntry> = HashMap::new();
+        let mut hdrs: HashMap<u64, SegHeader> = HashMap::new();
+        let mut s = oldest.div_ceil(every) * every;
+        while s <= head_seq {
+            if let Some((h, entries)) = vol.read_dir(log_id, idx_of(s), s, every as usize)? {
+                for e in entries.into_iter().flatten() {
+                    if e.seg_seq >= trust_from && e.seg_seq < s && idx_of(e.seg_seq) == e.seg_idx {
+                        listed.insert(e.seg_seq, e);
+                    }
+                }
+                hdrs.insert(s, h);
+            }
+            s += every;
+        }
+        for seq in oldest..=head_seq {
+            let idx = idx_of(seq);
+            if let Some(e) = listed.get(&seq) {
+                let summary = Some(SumFacts {
+                    t_last: e.t_last,
+                    epoch_last: e.epoch_last,
+                    truncated: e.sum_flags & sflags::TRUNCATED != 0,
+                });
+                ix.push_facts(vol, idx, &SegFacts { seq, epoch: e.epoch, t_first: e.t_first, summary });
+                continue;
+            }
+            let hdr = match hdrs.remove(&seq) {
+                Some(h) => Some(h),
+                None if seq == head_seq => Some(head.clone()),
+                None => match vol.probe(log_id, idx)? {
+                    SegProbe::Cur(h) if h.seg_seq == seq => Some(h),
+                    _ => None,
+                },
+            };
+            if let Some(h) = hdr {
+                ix.push(vol, idx, &h);
+            }
+        }
+        Ok(ix)
+    }
+
     /// Index one segment after the existing entries.
     fn push<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, hdr: &SegHeader) {
+        let summary = vol.read_summary(self.log_id, idx, hdr.seg_seq).ok().flatten().map(|s| SumFacts {
+            t_last: s.t_last,
+            epoch_last: s.epoch_last,
+            truncated: s.is_truncated(),
+        });
+        self.push_facts(vol, idx, &SegFacts { seq: hdr.seg_seq, epoch: hdr.epoch, t_first: hdr.t_first, summary });
+    }
+
+    fn push_facts<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, f: &SegFacts) {
         let last_epoch = self.spans.last().map(|s| s.epoch);
-        if let Some((e, r)) = index_segment(vol, self.log_id, idx, hdr, |ep| last_epoch != Some(ep)) {
+        if let Some((e, r)) = index_facts(vol, self.log_id, idx, f, |ep| last_epoch != Some(ep)) {
             let i = self.entries.len();
             self.entries.push(e);
             self.add_ranges(i, &r);
@@ -222,6 +299,27 @@ impl LogIndex {
     }
 }
 
+/// The oldest live segments are always probed, never taken from a directory:
+/// when the writer crashed it may have begun overwriting them (a torn header,
+/// up to the abandonment limit in a row), which a directory can't know.
+const DIR_UNTRUSTED_OLDEST: u64 = VERIFY_WINDOW as u64 + 2;
+
+/// What the index uses from a segment's header and summary.
+struct SegFacts {
+    seq: u64,
+    /// Header `epoch` and `t_first`.
+    epoch: u32,
+    t_first: i64,
+    /// From a valid summary for `seq`, if there is one.
+    summary: Option<SumFacts>,
+}
+
+struct SumFacts {
+    t_last: i64,
+    epoch_last: u32,
+    truncated: bool,
+}
+
 /// Index entry and per-epoch time ranges for one segment, from its header
 /// and summary, or by scanning it. `starts_span(epoch)` says whether a
 /// segment starting in `epoch` would start a new epoch span.
@@ -232,26 +330,40 @@ fn index_segment<D: BlockDev>(
     hdr: &SegHeader,
     starts_span: impl Fn(u32) -> bool,
 ) -> Option<(SegEntry, Vec<TimeRange>)> {
-    let seq = hdr.seg_seq;
-    let summary = vol.read_summary(log_id, idx, seq).ok().flatten();
+    let summary = vol.read_summary(log_id, idx, hdr.seg_seq).ok().flatten().map(|s| SumFacts {
+        t_last: s.t_last,
+        epoch_last: s.epoch_last,
+        truncated: s.is_truncated(),
+    });
+    index_facts(vol, log_id, idx, &SegFacts { seq: hdr.seg_seq, epoch: hdr.epoch, t_first: hdr.t_first, summary }, starts_span)
+}
+
+fn index_facts<D: BlockDev>(
+    vol: &Volume<D>,
+    log_id: u16,
+    idx: u32,
+    f: &SegFacts,
+    starts_span: impl Fn(u32) -> bool,
+) -> Option<(SegEntry, Vec<TimeRange>)> {
+    let seq = f.seq;
     // (epoch, t_min, t_max) for each epoch with timed records here.
     let mut ranges: Vec<(u32, i64, i64)> = Vec::new();
     // A summary describes a single-epoch segment, except that the header's
     // `t_first` is only a lower bound: after a crash that lost the segment's
     // first records, the writer resumes in it. Scan where exactness matters:
     // the segment that starts an epoch span.
-    let entry = match summary {
-        Some(s) if hdr.epoch == s.epoch_last && hdr.t_first != i64::MIN && !starts_span(hdr.epoch) => {
-            ranges.push((hdr.epoch, hdr.t_first, s.t_last));
+    let entry = match &f.summary {
+        Some(s) if f.epoch == s.epoch_last && f.t_first != i64::MIN && !starts_span(f.epoch) => {
+            ranges.push((f.epoch, f.t_first, s.t_last));
             SegEntry {
                 idx,
                 seq,
-                epoch: hdr.epoch,
+                epoch: f.epoch,
                 epoch_last: s.epoch_last,
-                t_first: hdr.t_first,
+                t_first: f.t_first,
                 t_last: s.t_last,
                 has_summary: true,
-                summary_usable: !s.is_truncated(),
+                summary_usable: !s.truncated,
             }
         }
         _ => {
@@ -269,11 +381,11 @@ fn index_segment<D: BlockDev>(
             SegEntry {
                 idx,
                 seq,
-                epoch: seg.epochs.first().copied().unwrap_or(hdr.epoch),
-                epoch_last: seg.epochs.last().copied().unwrap_or(hdr.epoch),
+                epoch: seg.epochs.first().copied().unwrap_or(f.epoch),
+                epoch_last: seg.epochs.last().copied().unwrap_or(f.epoch),
                 t_first: ranges.first().map_or(i64::MIN, |r| r.1),
                 t_last: ranges.last().map_or(i64::MIN, |r| r.2),
-                has_summary: summary.is_some(),
+                has_summary: f.summary.is_some(),
                 // Summary RAPs carry no epoch; scan multi-epoch segments.
                 summary_usable: false,
             }
@@ -339,7 +451,7 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
         seg.records
             .iter()
             .zip(&seg.epochs)
-            .filter(|(r, _)| r.hdr.is_start() && !matches!(r.hdr.ftype, FType::Pad | FType::Info))
+            .filter(|(r, _)| r.hdr.is_start() && !r.hdr.ftype.is_meta())
             .map(|(r, &e)| (r.hdr.stream_id, e, r.hdr.t_key))
             .collect()
     }

@@ -839,6 +839,7 @@ dependencies = [
  "vffs",
  "vffs-format",
  "vffs-fuse",
+ "vffs-health",
  "vffs-media",
  "vffs-view",
 ]
@@ -862,6 +863,14 @@ dependencies = [
  "pkg-config",
  "vffs",
  "vffs-view",
+]
+
+[[package]]
+name = "vffs-health"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror",
 ]
 
 [[package]]

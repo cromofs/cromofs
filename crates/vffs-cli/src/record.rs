@@ -53,6 +53,9 @@ pub struct RecordArgs<'a> {
     pub stats_file: Option<PathBuf>,
     /// Stop after this many seconds of input (0: until EOF or a signal).
     pub duration_s: u64,
+    /// Query card health (CMD56) this often, if the target is a native SD
+    /// card (0: never).
+    pub health_secs: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +452,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
     let started = Instant::now();
     let t0 = now_ns();
     let mut last_report = Instant::now();
+    let mut health = HealthPoll::new(a.target, a.health_secs);
     let mut last_bytes = 0u64;
     let mut input_bytes = 0u64;
     let mut known_streams = 0;
@@ -485,8 +489,9 @@ pub fn record(a: RecordArgs) -> Result<()> {
             }
             r.release(false)?;
         }
+        health.poll();
         if a.stats_secs > 0 && last_report.elapsed().as_secs() >= a.stats_secs {
-            let rep = Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: false };
+            let rep = Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: false, health: health.last };
             report(&r, &rep, &mut last_bytes, &mut stats_out);
             last_report = Instant::now();
         }
@@ -496,7 +501,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
         r.pes(p, arrival)?;
     }
     r.release(true)?;
-    let rep = Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: true };
+    let rep = Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: true, health: health.last };
     report(&r, &rep, &mut last_bytes, &mut stats_out);
     for v in r.video.iter().flatten() {
         eprintln!(
@@ -524,6 +529,45 @@ struct Report {
     input_bytes: u64,
     ts_dropped: u64,
     final_: bool,
+    health: Option<(u8, u8, vffs_health::Level)>,
+}
+
+/// Periodic CMD56 health checks. Only native SD cards (with a sysfs
+/// identity) are queried; anything else (image files, USB readers) disables
+/// it after one try.
+struct HealthPoll {
+    dev: PathBuf,
+    every: Option<Duration>,
+    next: Instant,
+    last: Option<(u8, u8, vffs_health::Level)>,
+}
+
+impl HealthPoll {
+    fn new(dev: &Path, secs: u64) -> Self {
+        let every = (secs > 0 && vffs_health::card_id(dev).is_ok()).then(|| Duration::from_secs(secs));
+        HealthPoll { dev: dev.into(), every, next: Instant::now(), last: None }
+    }
+
+    fn poll(&mut self) {
+        let Some(every) = self.every else { return };
+        if Instant::now() < self.next {
+            return;
+        }
+        self.next = Instant::now() + every;
+        match vffs_health::query(&self.dev, false) {
+            Ok((_, h)) => {
+                let level = h.level();
+                if level > vffs_health::Level::Ok && self.last.map(|l| l.2) != Some(level) {
+                    eprintln!("health {level}: card wear QLC {} % SLC {} % (replace the card before 100 %: it then becomes read-only)", h.qlc_used_pct, h.slc_used_pct);
+                }
+                self.last = Some((h.qlc_used_pct, h.slc_used_pct, level));
+            }
+            Err(e) => {
+                eprintln!("health: {e}; not checking again");
+                self.every = None;
+            }
+        }
+    }
 }
 
 fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &mut Option<std::fs::File>) {
@@ -539,7 +583,7 @@ fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &m
     let af = r.audio.as_ref().map_or(0, |a| a.frames);
     let final_ = rp.final_;
     eprintln!(
-        "{} {:>8.0}s  video {vf} audio {af}  wrote {:.1} MB ({rate:.2} MB/s)  WAF {:.4}  commits {}  flush p50 {p50:.1} p99 {p99:.1} max {:.1} ms  resync {} late {} ts-drop {}",
+        "{} {:>8.0}s  video {vf} audio {af}  wrote {:.1} MB ({rate:.2} MB/s)  WAF {:.4}  commits {}  flush p50 {p50:.1} p99 {p99:.1} max {:.1} ms  resync {} late {} ts-drop {}{}",
         if final_ { "final" } else { "stats" },
         elapsed,
         mb(st.write_bytes),
@@ -549,11 +593,12 @@ fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &m
         r.clock.resyncs,
         r.cnt.late,
         rp.ts_dropped,
+        rp.health.map_or(String::new(), |(q, sl, l)| format!("  health QLC {q} % SLC {sl} % {l}")),
     );
     if let Some(f) = out.as_mut() {
         let _ = writeln!(
             f,
-            "{{\"t\":\"{}\",\"elapsed_s\":{elapsed:.1},\"video_frames\":{vf},\"audio_frames\":{af},\"input_bytes\":{},\"payload_bytes\":{},\"device_bytes\":{},\"write_bytes\":{},\"write_MBps\":{rate:.3},\"host_waf\":{:.5},\"commits\":{},\"segments_closed\":{},\"flushes\":{},\"flush_p50_ms\":{p50:.2},\"flush_p99_ms\":{p99:.2},\"flush_max_ms\":{:.2},\"write_ms_total\":{},\"resyncs\":{},\"late\":{},\"bad_video\":{},\"bad_audio\":{},\"ts_dropped\":{},\"final\":{final_}}}",
+            "{{\"t\":\"{}\",\"elapsed_s\":{elapsed:.1},\"video_frames\":{vf},\"audio_frames\":{af},\"input_bytes\":{},\"payload_bytes\":{},\"device_bytes\":{},\"write_bytes\":{},\"write_MBps\":{rate:.3},\"host_waf\":{:.5},\"commits\":{},\"segments_closed\":{},\"flushes\":{},\"flush_p50_ms\":{p50:.2},\"flush_p99_ms\":{p99:.2},\"flush_max_ms\":{:.2},\"write_ms_total\":{},\"resyncs\":{},\"late\":{},\"bad_video\":{},\"bad_audio\":{},\"ts_dropped\":{},{}\"final\":{final_}}}",
             timefmt::format(now_ns()),
             rp.input_bytes,
             ws.payload_bytes,
@@ -570,6 +615,7 @@ fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &m
             r.cnt.bad_video,
             r.cnt.bad_audio,
             rp.ts_dropped,
+            rp.health.map_or(String::new(), |(q, sl, l)| format!("\"health_qlc_pct\":{q},\"health_slc_pct\":{sl},\"health\":\"{l}\",")),
         );
         let _ = f.flush();
     }

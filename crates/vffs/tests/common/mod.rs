@@ -95,6 +95,11 @@ pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, streams: &[u8], extr
     let live: Vec<u64> = live_segments(vol, log).unwrap().iter().map(|(_, h)| h.seg_seq).collect();
     let got: Vec<u64> = ix.entries.iter().map(|e| e.seq).collect();
     assert_eq!(got, live, "{ctx}: index entries");
+    // Built from directories (§7.5) where present: same as probing everything.
+    let probed = vffs::LogIndex::build_by_probing(vol, log).unwrap();
+    assert_eq!(ix.entries, probed.entries, "{ctx}: directory build entries");
+    assert_eq!(ix.spans, probed.spans, "{ctx}: directory build spans");
+    assert!(ix.time_ranges().eq(probed.time_ranges()), "{ctx}: directory build time ranges");
 
     let spans = expected_spans(&recs);
     let got_spans: Vec<(u32, i64, i64)> = ix.spans.iter().map(|s| (s.epoch, s.t_start, s.t_end)).collect();

@@ -5,7 +5,7 @@ A log-structured filesystem for continuous video recording (CVR) on microSD and 
 - Design and on-disk format: [`DESIGN.md`](DESIGN.md)
 - Project site: [`site/index.html`](site/index.html)
 
-**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and fragmented-MP4 export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. M3 (a by-time tree of fMP4 files synthesized on demand, served by `vffs view` or a read-only FUSE mount) is done; next is M4: raw-device I/O on Linux, health monitoring, the C API and a recorder daemon.
+**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and fragmented-MP4 export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. M3 (a by-time tree of fMP4 files synthesized on demand, served by `vffs view` or a read-only FUSE mount) is done. M4 is nearly done: raw-device I/O on Linux, a recorder daemon (`vffs record`; a 24 h soak passed on the test card), the C API, card health (`vffs health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
 
 ## Build
 
@@ -36,6 +36,9 @@ vffs export vol.img --at end-60 -o last-minute.mp4     # also: start, start+S; -
 
 # Live recording from an MPEG-TS feed (encoder timestamps; two video tiers + AAC)
 ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | vffs record /dev/sdX --stats-file stats.jsonl
+
+# Card wear (Linux, native SD slot, root): Micron CMD56 health report
+vffs health /dev/mmcblk0
 
 # The by-time tree: one fMP4 per minute, /<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4 (UTC)
 vffs view vol.img /main/2026-11-10/12                  # list (-l: sizes)

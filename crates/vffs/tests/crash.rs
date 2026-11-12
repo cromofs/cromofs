@@ -28,7 +28,7 @@ fn env_u64(k: &str, d: u64) -> u64 {
 }
 
 fn cfg() -> WriterConfig {
-    WriterConfig { chunk: 16 * 1024 }
+    WriterConfig { chunk: 16 * 1024, dir_every: 4 }
 }
 
 /// Deterministic payload: first 8 bytes = frame id, rest derived from it.
@@ -196,9 +196,9 @@ fn verify(dev: &SimDev, models: &mut [Model], clean: bool, ctx: &str) {
     }
 }
 
-fn run(seed: u64, steps: usize) {
+fn run(seed: u64, steps: usize, dev_segs: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut dev = SimDev::new(22 * SEG as u64);
+    let mut dev = SimDev::new(dev_segs * SEG as u64);
     let opt =
         MkfsOptions { seg_size: SEG, logs: vec![("a".into(), 1), ("b".into(), 1)], ..MkfsOptions::new([1; 16], 0) };
     mkfs(&dev, &opt).unwrap();
@@ -326,7 +326,20 @@ fn random_workloads_survive_crashes() {
     let n = env_u64("VFFS_SEEDS", 100);
     let base = env_u64("VFFS_SEED_BASE", 0);
     for seed in base..base + n {
-        run(seed, 400);
+        run(seed, 400, 22);
+    }
+}
+
+/// Logs large enough that index builds take most segments from directories
+/// (§7.5) rather than probing (the oldest few are always probed), with ring
+/// wraps, crashes mid-overwrite and restarts. `verify` checks the
+/// directory-built index against a full probe.
+#[test]
+fn random_workloads_with_directories_survive_crashes() {
+    let n = env_u64("VFFS_SEEDS", 100) / 10;
+    let base = env_u64("VFFS_SEED_BASE", 0) + 10_000;
+    for seed in base..base + n {
+        run(seed, 2500, 2 + 2 * 48);
     }
 }
 
@@ -446,7 +459,7 @@ fn stale_records_after_resume_are_not_resurrected() {
     // matching seq, rec_idx and prev_len. Only the CRC chain rejects it.
     let dev = SimDev::new(22 * SEG as u64);
     mkfs(&dev, &MkfsOptions { seg_size: SEG, ..MkfsOptions::new([7; 16], 0) }).unwrap();
-    let wc = WriterConfig { chunk: 4096 };
+    let wc = WriterConfig { chunk: 4096, dir_every: 4 };
     let frame = |id: u64| payload(id, 4096 - 64); // record = exactly one 4 KiB block
     let mut r = Recorder::open(Volume::open(&dev).unwrap(), wc).unwrap();
     let app = |r: &mut Recorder<&SimDev>, id: u64| {

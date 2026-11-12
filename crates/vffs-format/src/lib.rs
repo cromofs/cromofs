@@ -343,7 +343,7 @@ struct SegHeaderRaw {
     seg_seq: U64,
     seg_idx: U32,
     nstreams: U16,
-    rsvd0: U16,
+    dir_every: U16,
     t_first: I64,
     epoch: U32,
     rsvd1: U32,
@@ -364,6 +364,9 @@ pub struct SegHeader {
     pub seg_idx: u32,
     pub t_first: i64,
     pub epoch: u32,
+    /// The writer puts a directory record (§7.5) in every segment whose
+    /// `seg_seq` is a multiple of this; 0 = none.
+    pub dir_every: u16,
     /// Index = stream id; length ≤ `MAX_STREAMS`.
     pub streams: Vec<StreamPtrs>,
 }
@@ -385,6 +388,7 @@ impl SegHeader {
         raw.seg_seq.set(self.seg_seq);
         raw.seg_idx.set(self.seg_idx);
         raw.nstreams.set(self.streams.len() as u16);
+        raw.dir_every.set(self.dir_every);
         raw.t_first.set(self.t_first);
         raw.epoch.set(self.epoch);
         for (r, s) in raw.streams.iter_mut().zip(&self.streams) {
@@ -418,6 +422,7 @@ impl SegHeader {
             seg_idx: raw.seg_idx.get(),
             t_first: raw.t_first.get(),
             epoch: raw.epoch.get(),
+            dir_every: raw.dir_every.get(),
             streams: raw.streams[..n]
                 .iter()
                 .map(|s| StreamPtrs { last_kf: s.last_kf.to_opt(), last_rap: s.last_rap.to_opt() })
@@ -438,12 +443,19 @@ pub enum FType {
     Other = 3,
     Info = 4,
     Pad = 5,
+    /// Directory of earlier segments (§7.5). Not a frame.
+    Dir = 6,
 }
 
 impl FType {
     /// Random-access point: indexed in the segment summary.
     pub fn is_rap(self) -> bool {
         matches!(self, FType::Key | FType::SeekP)
+    }
+
+    /// Not a frame: INFO, PAD and DIR records.
+    pub fn is_meta(self) -> bool {
+        matches!(self, FType::Info | FType::Pad | FType::Dir)
     }
 }
 
@@ -456,6 +468,7 @@ impl TryFrom<u8> for FType {
             3 => FType::Other,
             4 => FType::Info,
             5 => FType::Pad,
+            6 => FType::Dir,
             _ => return Err(FormatError::Invalid("ftype")),
         })
     }
@@ -552,7 +565,10 @@ impl RecordHeader {
         if self.ftype == FType::Pad && (self.stream_id != PAD_STREAM || frag != 0) {
             return Err(FormatError::Invalid("pad"));
         }
-        if self.ftype != FType::Pad && self.stream_id as usize >= MAX_STREAMS {
+        if self.ftype == FType::Dir && (self.stream_id != PAD_STREAM || frag != 0) {
+            return Err(FormatError::Invalid("dir"));
+        }
+        if !matches!(self.ftype, FType::Pad | FType::Dir) && self.stream_id as usize >= MAX_STREAMS {
             return Err(FormatError::Invalid("stream_id"));
         }
         Ok(())
@@ -926,6 +942,108 @@ impl Summary {
             raps,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Directory (§7.5)
+// ---------------------------------------------------------------------------
+
+/// One earlier segment as a directory record describes it: the fields of its
+/// header and its summary that the segment index (§7.4) uses. A directory
+/// lists only segments whose header and summary were durable before it was
+/// written, so a reader may take these instead of reading them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirEntry {
+    pub seg_idx: u32,
+    pub seg_seq: u64,
+    /// Header `epoch` and `t_first`.
+    pub epoch: u32,
+    pub t_first: i64,
+    /// Summary `t_last`, `epoch_last` and `flags`.
+    pub t_last: i64,
+    pub epoch_last: u32,
+    pub sum_flags: u16,
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct DirEntryRaw {
+    seg_idx: U32,
+    epoch: U32,
+    seg_seq: U64,
+    t_first: I64,
+    t_last: I64,
+    epoch_last: U32,
+    sum_flags: U16,
+    rsvd: U16,
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct DirHdrRaw {
+    count: U32,
+    rsvd: U32,
+}
+
+const _: () = assert!(size_of::<DirEntryRaw>() == 40);
+pub const DIR_ENTRY_SIZE: usize = size_of::<DirEntryRaw>();
+/// Most entries in one directory record (so `dir_every` ≤ this).
+pub const MAX_DIR_ENTRIES: usize = 256;
+
+/// Payload bytes of a directory record with `n` entries.
+pub const fn dir_payload_len(n: usize) -> usize {
+    size_of::<DirHdrRaw>() + n * DIR_ENTRY_SIZE
+}
+
+pub fn encode_dir(entries: &[DirEntry]) -> Result<Vec<u8>> {
+    if entries.len() > MAX_DIR_ENTRIES {
+        return Err(FormatError::Invalid("dir entries"));
+    }
+    let mut out = Vec::with_capacity(dir_payload_len(entries.len()));
+    let hdr = DirHdrRaw { count: U32::new(entries.len() as u32), rsvd: U32::new(0) };
+    out.extend_from_slice(hdr.as_bytes());
+    for e in entries {
+        let r = DirEntryRaw {
+            seg_idx: U32::new(e.seg_idx),
+            epoch: U32::new(e.epoch),
+            seg_seq: U64::new(e.seg_seq),
+            t_first: I64::new(e.t_first),
+            t_last: I64::new(e.t_last),
+            epoch_last: U32::new(e.epoch_last),
+            sum_flags: U16::new(e.sum_flags),
+            rsvd: U16::new(0),
+        };
+        out.extend_from_slice(r.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Decodes a directory payload. Entries must have strictly increasing,
+/// nonzero `seg_seq`.
+pub fn decode_dir(b: &[u8]) -> Result<Vec<DirEntry>> {
+    let (hdr, rest) = DirHdrRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+    let n = hdr.count.get() as usize;
+    if n > MAX_DIR_ENTRIES || rest.len() != n * DIR_ENTRY_SIZE {
+        return Err(FormatError::Invalid("dir count"));
+    }
+    let mut out: Vec<DirEntry> = Vec::with_capacity(n);
+    for c in rest.chunks_exact(DIR_ENTRY_SIZE) {
+        let r = DirEntryRaw::read_from_bytes(c).map_err(|_| FormatError::Short)?;
+        let e = DirEntry {
+            seg_idx: r.seg_idx.get(),
+            seg_seq: r.seg_seq.get(),
+            epoch: r.epoch.get(),
+            t_first: r.t_first.get(),
+            t_last: r.t_last.get(),
+            epoch_last: r.epoch_last.get(),
+            sum_flags: r.sum_flags.get(),
+        };
+        if e.seg_seq == 0 || out.last().is_some_and(|p| p.seg_seq >= e.seg_seq) {
+            return Err(FormatError::Invalid("dir order"));
+        }
+        out.push(e);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

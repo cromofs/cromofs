@@ -25,7 +25,7 @@ Status: **implementation spec, v1**. Goals live in `CLAUDE.md`; this file record
 VFFS is a **set of circular logs on a raw block device**, not a general-purpose filesystem.
 
 - Space is reclaimed only by overwriting the oldest segment. There is **no garbage collection, no compaction, no allocation map**.
-- There is **no mutable metadata**: no checkpoint, journal, or inode table. All state is derived at mount time from self-describing segment headers and records.
+- There is **no mutable metadata**: no checkpoint, journal, or inode table. All state is derived at mount time from self-describing segment headers and records. Directory records (§7.5) only shorten that derivation: they are ordinary append-only records, written once, and readers may ignore them.
 - Writes are strictly sequential and append-only within each log. Every segment is written front to back, completely. Committed data is never rewritten in place.
 
 ### Invariants
@@ -99,7 +99,7 @@ The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer 
 | 32 | seg_seq | u64 | Per log, strictly increasing, never reused, **not** tied to position |
 | 40 | seg_idx | u32 | Physical index within the log, for self-checking |
 | 44 | nstreams | u16 | |
-| 46 | rsvd | u16 | |
+| 46 | dir_every | u16 | This writer puts a directory (§7.5) in every segment whose `seg_seq` is a multiple of this; 0 = none |
 | 48 | t_first | i64 | `t_key` of the first record (§8) |
 | 56 | epoch | u32 | Clock epoch at segment start (§8) |
 | 60 | rsvd | u32 | |
@@ -120,7 +120,7 @@ The record header is 64 bytes:
 | 20 | len | u32 | Payload bytes in **this fragment** |
 | 24 | prev_len | u32 | Total aligned size of the previous record, for backward traversal (0 for the first) |
 | 28 | stream_id | u8 | 0xFF for PAD |
-| 29 | ftype | u8 | `KEY=1, SEEK_P=2, OTHER=3, INFO=4, PAD=5` |
+| 29 | ftype | u8 | `KEY=1, SEEK_P=2, OTHER=3, INFO=4, PAD=5, DIR=6` |
 | 30 | flags | u16 | `FRAG_FIRST`, `FRAG_MID`, `FRAG_LAST`, `CLOCK_DISCONT` |
 | 32 | pts | i64 | Stream timebase |
 | 40 | dts_delta | i32 | `pts − dts`, in stream timebase (32 bits, like MP4's composition offset) |
@@ -285,7 +285,7 @@ Readers treat non-`CUR` or out-of-sequence segments as holes. Because `seg_seq` 
 
 After mount, a background task reads every segment's header and summary (about 2 × 4 KiB per segment) and builds the **segment index** (§8). Writing can start immediately. Time queries wait for the index or fall back to on-disk binary search when only one epoch exists. The index costs ~48 B per segment: 3 MB for 250 GB at 4 MiB, and 12 MB for 1 TB.
 
-Measured on the test card through the macOS reader, a full build probes 59,611 headers in about 20 s (about 3,000 reads/s). Possible speedups: coalesce the adjacent summary(i) + header(i+1) into one 8 KiB read, and use parallel reads (A2 command queue) on Linux.
+Measured on the test card through the macOS reader, a full build probes 59,611 headers in about 20 s (about 3,000 reads/s). In a native SD slot (cb63, SDR104, 5.15 `sdhci`) a random 4 KiB read costs about 0.29 ms wherever it lands. Coalescing summary(i) + header(i+1) into one 8 KiB read saves about 4%, and parallel reads gain nothing, because the host has no command queue. So probing costs about 0.58 ms per segment: 35 s for the 256 GB card and 2.3 min for 1 TB. Only reading fewer blocks helps, which is what directories do (§7.5).
 
 A segment is **scanned** instead of described by its header and summary when:
 - it has no valid summary (the head, a torn segment, or a summary not yet written; §6);
@@ -296,6 +296,24 @@ A segment is **scanned** instead of described by its header and summary when:
 The last rule exists because `t_first` is only a **lower bound** on the first record's time. After a crash that lost a segment's first records, the writer resumes inside that segment. A lower bound is harmless for the binary search, since the RAP walk-back corrects it, but span start times must be exact.
 
 **Refresh** (`LogReader::refresh`) catches up with a running writer without a rebuild: find the head (O(log n) probes), drop entries the ring reclaimed (rescanning the new first entry, which now starts a span), re-index trailing entries that have no summary yet (they may still grow), and probe new segments up to the head. The result equals a fresh build (tested after random write bursts, across laps and epochs). Readers sharing a segment cache evict re-indexed segments.
+
+### 7.5 Directories
+
+Every `dir_every`-th segment (default 128, `seg_seq % dir_every == 0`) starts with a **DIR** record at 4 KiB, before its INFO records. It lists the earlier segments of the log: for each one, the header fields and summary fields the index uses (`seg_idx`, `seg_seq`, `epoch`, `t_first`; `t_last`, `epoch_last`, summary flags). That's 40 bytes per entry, so a 128-entry record is 5 KiB, one per 512 MiB of 4 MiB segments, and adds about 0.001% to the host WAF.
+
+- **What a directory lists.** It lists only closed segments whose summary write succeeded, at most `dir_every` of them, oldest first. The record is emitted right after the segment's header-barrier flush (§6), so everything it describes is durable before it is written. After a restart the writer seeds the list by reading the headers and summaries of the segments before the head: at most `dir_every` probes, about 75 ms on the card. Without that, the segments written before a restart would have to be probed one by one.
+- **Cold build** (`LogIndex::build` when the head has `dir_every > 0`):
+  1. Find the head (§7.2).
+  2. Map each live seq to its index; the writer advances them together (§7.3).
+  3. Read each directory segment's header and DIR record in one 12 KiB read.
+  4. Take each live, listed segment from the directory. Probe every other live seq as before: those after the last directory, those written while directories were off, and the directory segments themselves.
+  5. Segments that need a scan are still scanned: span starts, multi-epoch segments, and segments without a summary.
+
+  On the 256 GB card this is about 470 directory reads instead of about 60,000 header and summary reads.
+- **The ring tail is always probed.** The oldest `VERIFY_WINDOW + 2` live seqs never come from a directory. When the writer crashed, it may have begun overwriting them: a torn header, or several when abandoned segments chain up to the limit. Directories written earlier can't know that. (The very first live segment is also always scanned, because it starts a span.)
+- **Same result.** A build from directories equals `LogIndex::build_by_probing` (the full probe). The crash suite checks this on 48-segment logs over several laps, with power cuts and restarts. A deterministic test tears tail headers out of order, and breaking the tail rule makes that test fail.
+
+Directories are immutable and redundant. A torn or missing DIR record (CRC, chain, `rec_idx == 0`) just means probing that range.
 
 ## 8. Time
 
@@ -374,7 +392,11 @@ A read-only tree of fragmented MP4 files, one per fixed wall-clock window (defau
 
 ## 10. Health and failure handling
 
-- **Micron CMD56** (`arg 0x110005FB`, Linux `MMC_IOC_CMD`): read the 512-byte block, check the header `"MEBU"`, then byte 8 = QLC % used and byte 9 = SLC % used. Poll hourly. This is a vendor-specific plugin; other vendors can be added.
+- **Micron CMD56** (`vffs-health`; `arg 0x110005FB`, Linux `MMC_IOC_CMD`, needs a native SD host and `CAP_SYS_RAWIO`): read the 512-byte block, check the header `"MEBU"`, then byte 8 = QLC % used and byte 9 = SLC % used.
+  - **Levels:** the more worn area decides; warn at 80%, critical at 95%, read-only at 100%.
+  - **Vendor check:** the query is sent only to cards with MID 0x09 (Micron) unless forced, since CMD56 arguments are vendor-specific. Other vendors can be added.
+  - **Where to see it:** `vffs health DEV` prints it. `vffs record` polls it at startup and hourly (`--health-secs`) and adds it to the stats lines.
+  - **On the test card** (cb63, `mmc1`): 0% QLC and 0% SLC after the 24 h soak (about 1 full-card write of 960).
 - **Write-protect or `WP_VIOLATION` error**: the volume becomes read-only. Stop recording, alert, and keep serving playback.
 - **Metrics**:
   - flush latency
@@ -399,7 +421,7 @@ crates/
   vffs-fuse     read-only FUSE mount of the tree (Linux: pure Rust; macOS: macFUSE); not a default member
   vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export, view; mount (feature `fuse`); verify (fsck) later
   vffs-capi     C API (cbindgen header include/vffs.h; lib vffs_capi, static and shared): recorder, clips by time
-  vffs-health   CMD56 (Linux)
+  vffs-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
 ```
 
 ### BlockDev trait
@@ -447,7 +469,7 @@ Optional fault modes:
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (fMP4) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
 | M3 ✅ | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works (`scripts/e2e-media.sh` on macOS/macFUSE: mounted files identical to `vffs view`, bit-exact frames and audio, frame-accurate seek; tree also checked on the test card through `vffs view`). Not yet: interactive VLC, a Linux mount, the card through the mount |
-| M4 ◐ | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader), `vffs-capi` (Rust tests; C and C++ smoke builds on macOS and Linux). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. Not yet: `vffs-health` (needs a native SD host for CMD56) |
+| M4 ◐ | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader), `vffs-capi` (Rust tests; C and C++ smoke builds on macOS and Linux). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. `vffs-health` works in a native slot (cb63; `vffs health`, recorder stats). Directories (§7.5) cut cold index builds by about 128×. Not yet: flush latency and power-cut tests in the native slot (write-back cache) |
 | Later | More codecs in `vffs-media`, `ingest` and the fMP4 writer: Opus audio (`Opus` sample entry + `dOps`, 48 kHz timebase, pre-skip from OpusHead) and VP8/VP9/AV1/AV2 video (`vp08`/`vp09` + `vpcC`, `av01` + `av1C`; AV2 fourcc and config box once its MP4 binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and plays from the export |
 
 ## 12. Open questions

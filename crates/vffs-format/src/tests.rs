@@ -57,6 +57,7 @@ fn seg_header_roundtrip() {
         seg_idx: 4,
         t_first: 1_700_000_000_000_000_000,
         epoch: 2,
+        dir_every: 128,
         streams: vec![StreamPtrs { last_kf: Some(p), last_rap: Some(p) }, StreamPtrs::default()],
     };
     let b = h.encode().unwrap();
@@ -214,4 +215,31 @@ fn stream_info_roundtrip() {
     let b = si.encode().unwrap();
     assert_eq!(StreamInfo::decode(&b).unwrap(), si);
     assert!(StreamInfo::decode(&b[..b.len() - 1]).is_err());
+}
+
+#[test]
+fn dir_roundtrip_and_validation() {
+    let e = |seq: u64| DirEntry {
+        seg_idx: seq as u32 % 7,
+        seg_seq: seq,
+        epoch: 1,
+        t_first: seq as i64 * 1000,
+        t_last: seq as i64 * 1000 + 999,
+        epoch_last: 1,
+        sum_flags: 0,
+    };
+    let v: Vec<DirEntry> = (10..140).map(e).collect();
+    let b = encode_dir(&v).unwrap();
+    assert_eq!(b.len(), dir_payload_len(v.len()));
+    assert_eq!(decode_dir(&b).unwrap(), v);
+    assert_eq!(decode_dir(&encode_dir(&[]).unwrap()).unwrap(), vec![]);
+    // Truncated, padded, out of order, too many.
+    assert!(decode_dir(&b[..b.len() - 1]).is_err());
+    assert!(decode_dir(&[b.clone(), vec![0]].concat()).is_err());
+    assert!(decode_dir(&encode_dir(&[e(5), e(5)]).unwrap()).is_err());
+    assert!(encode_dir(&(1..=MAX_DIR_ENTRIES as u64 + 1).map(e).collect::<Vec<_>>()).is_err());
+    // Arbitrary bytes never panic.
+    for n in 0..64 {
+        let _ = decode_dir(&vec![0xA5; n]);
+    }
 }
