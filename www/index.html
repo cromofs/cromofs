@@ -1,83 +1,63 @@
-<!doctype html>
-<html lang="en">
-<head>
+<!DOCTYPE html>
+<html lang="en"><head>
 <meta charset="utf-8">
+<title>VFFS</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>VFFS — Video Flash Filesystem</title>
-<meta name="description" content="Log-structured filesystem for continuous video recording to microSD: write amplification ~1.0, power-cut safe, seek by time, plays as MP4.">
+<meta name="description" content="Log-structured filesystem for continuous video recording to microSD.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
-<style>body { font-family: "Courier New", Courier, monospace; }</style>
+<link rel="stylesheet" href="main.css" type="text/css">
 </head>
 <body>
-<h1><img src="logo.svg" alt="" width="40" height="40"> VFFS</h1>
-<p>Video Flash Filesystem</p>
+<h1><img src="logo.svg" alt="">VFFS</h1>
 
-<p>Record continuous video to microSD.</p>
-<p>VFFS stores one recording as a ring of segments. It writes sequentially, overwrites the oldest segment when the card is full, and never rewrites data in place. No files, no allocation table.</p>
+<p><strong>VFFS</strong> (Video Flash Filesystem) is a log-structured filesystem
+for continuous video recording to microSD. It stores one recording as a ring of
+segments, each the size of the card's erase unit, written strictly in sequence.
+When the card is full, the oldest segment is overwritten. There are no files,
+no allocation table, and no in-place updates.</p>
 
-<pre>| seg | seg | seg | seg | seg | ... | seg |
-                    ^     ^
-                    |     oldest: overwritten next
-                    writing; wraps to the start
+<p><strong>VFFS</strong> keeps <em>write amplification</em> at ~1.0, is
+<em>power-cut safe</em>, <em>seeks by time</em>, and <em>plays as MP4</em>.</p>
 
-1 segment = 1 erase unit of the card</pre>
+<h2>Properties</h2>
 
-<h2>Benefits</h2>
-<dl>
-  <dt>Write amplification ~1.0</dt>
-  <dd>Segments align to erase units and are written front to back. Measured: 1.006 over 24 h, 236 GB.</dd>
-
-  <dt>Power-cut safe</dt>
-  <dd>Commits every ~1 s. Measured loss on card pull: 1.5-2 s. No repair on mount.</dd>
-
-  <dt>Fine-grained reclaim</dt>
-  <dd>Reclaims one segment (a few MB) at a time, not one clip file.</dd>
-
-  <dt>Seek by time</dt>
-  <dd>Binary search over segment headers. Measured cold open, 40 GB recording: 0.5 s.</dd>
-
-  <dt>No gaps</dt>
-  <dd>One continuous stream; no clip-file rollover.</dd>
-
-  <dt>Plays as MP4</dt>
-  <dd>Synthesizes fragmented MP4 per minute on read. On Linux, mount read-only via FUSE.</dd>
-
-  <dt>Multiple resolutions, one audio track</dt>
-  <dd>Stores main and sub video streams; stores audio once and muxes it into either.</dd>
-
-  <dt>Checksummed</dt>
-  <dd>Detects and skips damaged data.</dd>
-
-  <dt>Card health</dt>
-  <dd>Reads wear level (Micron CMD56). At end of life the card becomes read-only; recordings remain readable.</dd>
-</dl>
-
-<h2>Try it</h2>
-<pre># build (Rust; add --features fuse for mount)
-cargo build --release -p vffs-cli --features fuse
-
-# format a card (or an image file: vol.img --size 4G)
-vffs mkfs /dev/mmcblk0 --force
-
-# record a live MPEG-TS feed: two video tiers + AAC
-ffmpeg ... -f mpegts - | vffs record /dev/mmcblk0
-
-# browse by time
-vffs mount /dev/mmcblk0 /mnt/video
-ls /mnt/video/main/2026-11-12/14/
-14-00-00.mp4  14-01-00.mp4  14-02-00.mp4  ...</pre>
-<p>C API (vffs.h): record frames, read clips by time.</p>
-
-<h2>Status</h2>
 <ul>
-  <li>Pre-1.0; on-disk format may change.</li>
-  <li>Tested: randomized crash injection; 24 h soak and power pulls on a real card.</li>
-  <li>Codecs: H.264, H.265, AAC.</li>
-  <li>Rust. Linux; macOS for development. MIT or Apache-2.0.</li>
+<li>Write amplification: measured 1.006 over a 24 h, 236 GB soak.</li>
+<li>Power cut: commits every ~1 s; measured loss on card pull 1.5&ndash;2 s; no
+repair on mount.</li>
+<li>Reclaim: one segment (a few MB) at a time, not one clip file.</li>
+<li>Seek: binary search by timestamp; cold open of a 40 GB recording in 0.5 s.</li>
+<li>No gaps: one continuous stream, no clip-file rollover.</li>
+<li>Playback: fragmented MP4 synthesized per minute on read; read-only FUSE
+mount on Linux.</li>
+<li>Streams: main and sub video; audio stored once, muxed into either.</li>
+<li>Integrity: checksums on all data; damaged data is detected and skipped.</li>
+<li>Card health: reads wear level (Micron CMD56); a worn-out card becomes
+read-only and recordings remain readable.</li>
 </ul>
 
-<hr>
-<p><a href="https://github.com/">source</a> · <a href="https://github.com/">design (DESIGN.md)</a></p>
-</body>
-</html>
+<h2>Usage</h2>
+
+<ul>
+<li>Build: <code>cargo build --release -p vffs-cli --features fuse</code></li>
+<li>Format: <code>vffs mkfs /dev/mmcblk0 --force</code></li>
+<li>Record an MPEG-TS feed: <code>ffmpeg ... -f mpegts - | vffs record /dev/mmcblk0</code></li>
+<li>Mount: <code>vffs mount /dev/mmcblk0 /mnt/video</code>, then
+<code>/mnt/video/main/2026-11-12/14/14-00-00.mp4</code></li>
+<li>Embed: C API (<code>vffs.h</code>) to record frames and read clips by time.</li>
+</ul>
+
+<h2>Source Code</h2>
+
+<ul>
+<li><a href="https://github.com/">Git repository</a></li>
+<li><a href="https://github.com/">Design and on-disk format</a> (DESIGN.md)</li>
+</ul>
+
+<h2>Status</h2>
+
+<p>Pre-1.0; the on-disk format may change. Tested by randomized crash injection,
+and on a real card with a 24 h soak and power pulls. Codecs: H.264, H.265, AAC.
+Written in Rust for Linux; macOS for development. Licensed MIT or Apache-2.0.</p>
+</body></html>

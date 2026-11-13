@@ -1,0 +1,17 @@
+@media (orientation: landscape) {
+	body {
+		margin-left: 10%;
+		margin-right: 10%;
+	}
+}
+
+h1 img {
+	height: 1em;
+	vertical-align: -0.1em;
+	margin-right: 0.3em;
+}
+
+code {
+	background-color: rgba(128, 128, 128, 0.18);
+	padding: 2px 4px 2px 4px;
+}
