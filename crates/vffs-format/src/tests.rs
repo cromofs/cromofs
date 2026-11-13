@@ -140,7 +140,15 @@ fn fragment_flags_validated() {
 fn summary_roundtrip_and_truncation() {
     let rap =
         |i: u32| RapEntry { offset: 4096 + i * 64, stream_id: 0, ftype: FType::SeekP, pts: i as i64, t_key: i as i64 };
-    let s = Summary { seg_seq: 8, hdr_crc: 0xdead_beef, t_last: 99, nrecs: 10, flags: 0, epoch_last: 0, raps: (0..5).map(rap).collect() };
+    let s = Summary {
+        seg_seq: 8,
+        hdr_crc: 0xdead_beef,
+        t_last: 99,
+        nrecs: 10,
+        flags: 0,
+        epoch_last: 0,
+        raps: (0..5).map(rap).collect(),
+    };
     assert_eq!(Summary::decode(&s.encode().unwrap()[..]).unwrap(), s);
 
     let big = Summary { raps: (0..(MAX_RAPS as u32 + 10)).map(rap).collect(), ..s };

@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      # Default members, then the FUSE mount (pure Rust on Linux).
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test -p vffs-fuse
+      # The C API from C.
+      - run: |
+          cargo build --release -p vffs-capi
+          cc -Wall -Werror -o smoke crates/vffs-capi/examples/smoke.c \
+            -Icrates/vffs-capi/include target/release/libvffs_capi.a -lpthread -ldl -lm
+          cargo build --release -p vffs-cli
+          target/release/vffs mkfs vol.img --size 64M --seg-size 1M --force
+          ./smoke vol.img clip.mp4
+
+  crash-suite:
+    # More seeds of the randomized crash-injection tests (DESIGN.md §11).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p vffs --test crash
+        env:
+          VFFS_SEEDS: "1000"
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo build --workspace
+
+  arm64:
+    # Static binary for ARM camera SoCs (Linux, musl), linked with rust-lld.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - run: cargo build --release -p vffs-cli --target aarch64-unknown-linux-musl
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vffs-aarch64-linux-musl
+          path: target/aarch64-unknown-linux-musl/release/vffs
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace

@@ -269,7 +269,11 @@ impl<D: BlockDev> Volume<D> {
             return Ok(None);
         }
         let hdr = match SegHeader::decode(&b[..BLOCK_SIZE]) {
-            Ok(h) if h.vol_uuid == self.sb.vol_uuid && h.log_id == log_id && h.seg_idx == idx && h.seg_seq == seg_seq => h,
+            Ok(h)
+                if h.vol_uuid == self.sb.vol_uuid && h.log_id == log_id && h.seg_idx == idx && h.seg_seq == seg_seq =>
+            {
+                h
+            }
             _ => return Ok(None),
         };
         let o = DATA_OFF as usize;

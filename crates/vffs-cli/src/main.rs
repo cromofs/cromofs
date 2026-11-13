@@ -282,7 +282,18 @@ fn main() -> Result<()> {
             vffs_fuse::mount(vffs_view::View::new(vol, view.config()), &mountpoint, opts)
                 .with_context(|| format!("mounting at {}", mountpoint.display()))
         }
-        Cmd::Record { target, input, video, audio, no_audio, commit_ms, stats_secs, stats_file, duration, health_secs } => {
+        Cmd::Record {
+            target,
+            input,
+            video,
+            audio,
+            no_audio,
+            commit_ms,
+            stats_secs,
+            stats_file,
+            duration,
+            health_secs,
+        } => {
             let video = if video.is_empty() { vec![(1, 0), (0, 0)] } else { video };
             record::record(record::RecordArgs {
                 target: &target,
@@ -641,7 +652,14 @@ fn cmd_health(dev: &Path, json: bool, dump: bool, force: bool) -> Result<()> {
     if json {
         println!(
             "{{\"device\":{:?},\"mid\":{},\"oem\":{:?},\"name\":{:?},\"date\":{:?},\"qlc_used_pct\":{},\"slc_used_pct\":{},\"level\":\"{}\"}}",
-            dev.display().to_string(), id.mid, id.oem, id.name, id.date, h.qlc_used_pct, h.slc_used_pct, h.level()
+            dev.display().to_string(),
+            id.mid,
+            id.oem,
+            id.name,
+            id.date,
+            h.qlc_used_pct,
+            h.slc_used_pct,
+            h.level()
         );
     } else {
         println!("card    {} {} (MID 0x{:02x}, OEM {}), made {}", dev.display(), id.name, id.mid, id.oem, id.date);
@@ -650,7 +668,12 @@ fn cmd_health(dev: &Path, json: bool, dump: bool, force: bool) -> Result<()> {
         }
         println!("QLC     {:3} % of rated P/E cycles used (user data)", h.qlc_used_pct);
         println!("SLC     {:3} % used (firmware, cache)", h.slc_used_pct);
-        println!("status  {} (warn at {} %, critical at {} %, read-only at 100 %)", h.level(), vffs_health::WARN_PCT, vffs_health::CRITICAL_PCT);
+        println!(
+            "status  {} (warn at {} %, critical at {} %, read-only at 100 %)",
+            h.level(),
+            vffs_health::WARN_PCT,
+            vffs_health::CRITICAL_PCT
+        );
     }
     if dump {
         for (i, row) in h.raw.chunks(16).enumerate() {

@@ -491,7 +491,14 @@ pub fn record(a: RecordArgs) -> Result<()> {
         }
         health.poll();
         if a.stats_secs > 0 && last_report.elapsed().as_secs() >= a.stats_secs {
-            let rep = Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: false, health: health.last };
+            let rep = Report {
+                started,
+                last_report,
+                input_bytes,
+                ts_dropped: demux.dropped,
+                final_: false,
+                health: health.last,
+            };
             report(&r, &rep, &mut last_bytes, &mut stats_out);
             last_report = Instant::now();
         }
@@ -501,7 +508,8 @@ pub fn record(a: RecordArgs) -> Result<()> {
         r.pes(p, arrival)?;
     }
     r.release(true)?;
-    let rep = Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: true, health: health.last };
+    let rep =
+        Report { started, last_report, input_bytes, ts_dropped: demux.dropped, final_: true, health: health.last };
     report(&r, &rep, &mut last_bytes, &mut stats_out);
     for v in r.video.iter().flatten() {
         eprintln!(
@@ -558,7 +566,10 @@ impl HealthPoll {
             Ok((_, h)) => {
                 let level = h.level();
                 if level > vffs_health::Level::Ok && self.last.map(|l| l.2) != Some(level) {
-                    eprintln!("health {level}: card wear QLC {} % SLC {} % (replace the card before 100 %: it then becomes read-only)", h.qlc_used_pct, h.slc_used_pct);
+                    eprintln!(
+                        "health {level}: card wear QLC {} % SLC {} % (replace the card before 100 %: it then becomes read-only)",
+                        h.qlc_used_pct, h.slc_used_pct
+                    );
                 }
                 self.last = Some((h.qlc_used_pct, h.slc_used_pct, level));
             }
@@ -615,7 +626,9 @@ fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &m
             r.cnt.bad_video,
             r.cnt.bad_audio,
             rp.ts_dropped,
-            rp.health.map_or(String::new(), |(q, sl, l)| format!("\"health_qlc_pct\":{q},\"health_slc_pct\":{sl},\"health\":\"{l}\",")),
+            rp.health.map_or(String::new(), |(q, sl, l)| format!(
+                "\"health_qlc_pct\":{q},\"health_slc_pct\":{sl},\"health\":\"{l}\","
+            )),
         );
         let _ = f.flush();
     }

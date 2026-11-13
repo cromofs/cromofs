@@ -34,7 +34,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("not an SD/MMC block device with sysfs identity: {0}")]
     NotMmc(PathBuf),
-    #[error("card manufacturer 0x{mid:02x} ({name}) is not Micron; CMD56 health arguments are vendor-specific (use force to try anyway)")]
+    #[error(
+        "card manufacturer 0x{mid:02x} ({name}) is not Micron; CMD56 health arguments are vendor-specific (use force to try anyway)"
+    )]
     NotMicron { mid: u32, name: String },
     #[error("health block has header {0:02x?}, expected \"MEBU\" (card doesn't support HEALTH STATUS)")]
     BadHeader([u8; 4]),
@@ -165,7 +167,9 @@ fn sysfs_device(dev: &Path) -> Result<PathBuf> {
     let name = real.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::NotMmc(dev.into()))?;
     // mmcblk0p1 → mmcblk0
     let disk = match name.rfind('p') {
-        Some(i) if name.starts_with("mmcblk") && i > 6 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
+        Some(i) if name.starts_with("mmcblk") && i > 6 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => {
+            &name[..i]
+        }
         _ => name,
     };
     let sys = Path::new("/sys/block").join(disk).join("device");

@@ -108,7 +108,8 @@ impl Gen {
 }
 
 fn recorder(dev: &SimDev) -> Recorder<&SimDev> {
-    let mut r = Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 64 * 1024, ..Default::default() }).unwrap();
+    let mut r =
+        Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 64 * 1024, ..Default::default() }).unwrap();
     r.set_stream(1, 0, video_info()).unwrap();
     r.set_stream(0, 1, audio_info()).unwrap();
     r
