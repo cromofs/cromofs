@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>VFFS — Video Flash Filesystem</title>
-<meta name="description" content="A filesystem for cameras that record continuously to microSD: ~1x write amplification, power-cut safe, seek by time, plays as MP4.">
+<meta name="description" content="Log-structured filesystem for continuous video recording to microSD: write amplification ~1.0, power-cut safe, seek by time, plays as MP4.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <style>body { font-family: "Courier New", Courier, monospace; }</style>
 </head>
@@ -13,8 +13,8 @@
 <h1><img src="logo.svg" alt="" width="40" height="40"> VFFS</h1>
 <p>Video Flash Filesystem</p>
 
-<p>A filesystem for cameras that record around the clock to a microSD card.</p>
-<p>The card holds one continuous recording in a ring. New video overwrites the oldest. There are no files, no allocation table, and nothing is ever rewritten in place: only what flash handles best, a strictly sequential stream.</p>
+<p>Record continuous video to microSD.</p>
+<p>VFFS stores one recording as a ring of segments. It writes sequentially, overwrites the oldest segment when the card is full, and never rewrites data in place. No files, no allocation table.</p>
 
 <pre>| seg | seg | seg | seg | seg | ... | seg |
                     ^     ^
@@ -25,32 +25,32 @@
 
 <h2>Benefits</h2>
 <dl>
-  <dt>Write amplification ~1.0x</dt>
-  <dd>Segments match the card's erase units and are written front to back. Measured 1.006 over a 24 h, 236 GB soak. Cards last longer.</dd>
+  <dt>Write amplification ~1.0</dt>
+  <dd>Segments align to erase units and are written front to back. Measured: 1.006 over 24 h, 236 GB.</dd>
 
   <dt>Power-cut safe</dt>
-  <dd>Commits about once a second. Pull the card mid-recording: at most ~2 s is lost, and there's no repair step.</dd>
+  <dd>Commits every ~1 s. Measured loss on card pull: 1.5-2 s. No repair on mount.</dd>
 
-  <dt>Always full, always useful</dt>
-  <dd>The oldest footage is reclaimed a few MB at a time, not a whole clip file at a time.</dd>
+  <dt>Fine-grained reclaim</dt>
+  <dd>Reclaims one segment (a few MB) at a time, not one clip file.</dd>
 
   <dt>Seek by time</dt>
-  <dd>Any moment on the card in a few reads. Cold open of a 40 GB recording: 0.5 s.</dd>
+  <dd>Binary search over segment headers. Measured cold open, 40 GB recording: 0.5 s.</dd>
 
   <dt>No gaps</dt>
-  <dd>One continuous stream: no frames dropped when a clip file rolls over.</dd>
+  <dd>One continuous stream; no clip-file rollover.</dd>
 
   <dt>Plays as MP4</dt>
-  <dd>Fragmented MP4 files are built on the fly, by minute, from the recording. On Linux, mount it read-only and open the files in any player.</dd>
+  <dd>Synthesizes fragmented MP4 per minute on read. On Linux, mount read-only via FUSE.</dd>
 
-  <dt>Several resolutions, audio stored once</dt>
-  <dd>Record main and sub streams; audio is muxed into whichever you play.</dd>
+  <dt>Multiple resolutions, one audio track</dt>
+  <dd>Stores main and sub video streams; stores audio once and muxes it into either.</dd>
 
   <dt>Checksummed</dt>
-  <dd>Damaged data is detected and skipped, never played as garbage.</dd>
+  <dd>Detects and skips damaged data.</dd>
 
   <dt>Card health</dt>
-  <dd>Reads the card's wear level (Micron CMD56). A worn-out card turns read-only; recordings stay playable.</dd>
+  <dd>Reads wear level (Micron CMD56). At end of life the card becomes read-only; recordings remain readable.</dd>
 </dl>
 
 <h2>Try it</h2>
@@ -67,13 +67,14 @@ ffmpeg ... -f mpegts - | vffs record /dev/mmcblk0
 vffs mount /dev/mmcblk0 /mnt/video
 ls /mnt/video/main/2026-11-12/14/
 14-00-00.mp4  14-01-00.mp4  14-02-00.mp4  ...</pre>
-<p>Embedding in a camera: a C API (vffs.h) to record frames and to serve clips by time.</p>
+<p>C API (vffs.h): record frames, read clips by time.</p>
 
 <h2>Status</h2>
 <ul>
-  <li>Early but working: tested by randomized crash injection and on real cards (24 h soak, power pulls).</li>
-  <li>H.264, H.265 and AAC. The on-disk format may still change before 1.0.</li>
-  <li>Rust, Linux first (macOS for development). MIT or Apache-2.0.</li>
+  <li>Pre-1.0; on-disk format may change.</li>
+  <li>Tested: randomized crash injection; 24 h soak and power pulls on a real card.</li>
+  <li>Codecs: H.264, H.265, AAC.</li>
+  <li>Rust. Linux; macOS for development. MIT or Apache-2.0.</li>
 </ul>
 
 <hr>
