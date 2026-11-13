@@ -2,3 +2,5 @@
 # Vendor datasheets are marked confidential/proprietary; keep local only.
 /datasheets/
 *.img
+/c/build/
+.DS_Store

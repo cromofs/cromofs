@@ -6,7 +6,7 @@ Status: **implementation spec, v1**. Goals live in `CLAUDE.md`; this file record
 
 | Topic | Decision |
 |---|---|
-| Language | Rust workspace; C API via `cbindgen` |
+| Language | Rust workspace; C API via `cbindgen`; a C99 port of the library behind the same API (`c/`) |
 | Target | Linux on ARM (aarch64/armv7) camera SoCs; portable, open-source. macOS supported for development (file images, raw `/dev/rdiskN`) |
 | Model | N circular logs on a raw block device. No GC, no mutable metadata |
 | Segment size `S` | Format-time parameter, power of two, = AU. Default 4 MiB; `mkfs` reads `preferred_erase_size` on Linux |
@@ -425,6 +425,23 @@ crates/
   vffs-capi     C API (cbindgen header include/vffs.h; lib vffs_capi, static and shared): recorder, clips by time
   vffs-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
 ```
+
+### C port
+
+`c/` is a module-for-module port of `vffs-format`, `vffs`, the clip part of
+`vffs-view` and `vffs-media`, and `vffs-capi`, in C99 (no compiler
+extensions) plus POSIX, behind the same `vffs.h`: a program links against
+either library unchanged. Not ported: the CLI, the FUSE view, MPEG-TS
+ingest and the health query.
+
+The two are kept equivalent by a differential test (`make -C c diff`): one
+workload, built against both libraries, must leave byte-identical images
+and read back identical clips, also after a reformat, with a reader open
+while recording, from crash images (torn and lost writes, from a C port of
+`SimDev`) and from corrupt images. That makes equivalence a decision-level
+property: ties, rounding, error codes and the probe order of binary
+searches (which matters only on corrupt data) follow the Rust code. A
+change to either side's decisions needs the same change in the other.
 
 ### BlockDev trait
 

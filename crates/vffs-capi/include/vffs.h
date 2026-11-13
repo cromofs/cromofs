@@ -64,6 +64,27 @@ typedef struct VffsReader VffsReader;
 // A recorder on one volume.
 typedef struct VffsRecorder VffsRecorder;
 
+// Volume layout for `vffs_mkfs`. Zero fields take the defaults.
+typedef struct {
+  // Segment size in bytes: a power of two, 64 KiB to 256 MiB; match the
+  // card's erase unit. 0 = 4 MiB.
+  uint32_t seg_size;
+  // Commit padding unit: a power of two, 512 to 4096. 0 = 4096.
+  uint32_t pad_unit;
+  // Number of logs, at most 8. 0 = two logs, "sub" (41%) and "main" (59%).
+  uint32_t nlogs;
+  // `nlogs` log names (NUL-terminated, at most 48 bytes) and weights;
+  // segments are split between logs in proportion to weight.
+  const char *const *log_names;
+  const uint32_t *log_weights;
+  // Volume UUID; all zero = random.
+  uint8_t vol_uuid[16];
+  // Creation time, ns since the Unix epoch; 0 = now.
+  uint64_t created_ns;
+  // 1 = discard all log segments first (best effort).
+  uint8_t discard;
+} VffsMkfsOptions;
+
 // A stream's configuration. `extradata` (avcC / hvcC / AudioSpecificConfig)
 // is copied; it need not outlive the call.
 typedef struct {
@@ -151,6 +172,14 @@ const char *vffs_last_error(void);
 
 // Library version, e.g. "0.1.0".
 const char *vffs_version(void);
+
+// Format a device or an existing image file (its size is the volume's).
+// `opt` may be null for the defaults. Destroys what the device held.
+//
+// # Safety
+// `path` is a NUL-terminated string; `opt` is null or valid, with
+// `log_names` and `log_weights` valid for `nlogs` entries.
+int32_t vffs_mkfs(const char *path, const VffsMkfsOptions *opt);
 
 // Open a formatted device or image for recording (recovers after a crash).
 //

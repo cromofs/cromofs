@@ -62,9 +62,27 @@ jobs:
           name: vffs-aarch64-linux-musl
           path: target/aarch64-unknown-linux-musl/release/vffs
 
+  c-port:
+    # The C99 port: strict build, unit tests, sanitizers (ASan, UBSan, LSan)
+    # and the differential test against the Rust library.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: make -C c CC=gcc check
+      - run: make -C c CC=clang clean all
+      - run: make -C c CC=gcc asan
+      - run: make -C c CC=gcc diff SEEDS=2 STEPS=12000
+      - run: sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+      - run: |
+          aarch64-linux-gnu-gcc -static -std=c99 -pedantic-errors -Wall -Wextra -Werror -O2 \
+            -Icrates/vffs-capi/include -Ic/src c/src/*.c c/tests/unit.c -lpthread -lm -o unit-a64
+          qemu-aarch64-static ./unit-a64
+
   macos:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
+      - run: make -C c check

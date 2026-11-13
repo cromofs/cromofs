@@ -130,3 +130,41 @@ fn bad_arguments_are_rejected() {
         vffs_clip_free(ptr::null_mut());
     }
 }
+
+#[test]
+fn mkfs_lays_out_the_requested_logs() {
+    let dir = std::env::temp_dir().join(format!("vffs-capi-mkfs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("m.img");
+    FileDev::create_image(&p, 32 << 20).unwrap();
+    let path = CString::new(p.to_str().unwrap()).unwrap();
+    let names = [CString::new("one").unwrap(), CString::new("two").unwrap(), CString::new("three").unwrap()];
+    let name_ptrs: Vec<*const std::ffi::c_char> = names.iter().map(|n| n.as_ptr()).collect();
+    let weights = [1u32, 1, 2];
+    let opt = VffsMkfsOptions {
+        seg_size: 256 << 10,
+        pad_unit: 0,
+        nlogs: 3,
+        log_names: name_ptrs.as_ptr(),
+        log_weights: weights.as_ptr(),
+        vol_uuid: [7; 16],
+        created_ns: 5,
+        discard: 0,
+    };
+    unsafe {
+        assert_eq!(vffs_mkfs(path.as_ptr(), &opt), VFFS_OK, "{}", last_error());
+        let mut rd: *mut VffsReader = ptr::null_mut();
+        assert_eq!(vffs_reader_open(path.as_ptr(), &mut rd), VFFS_OK, "{}", last_error());
+        assert_eq!(vffs_reader_logs(rd), 3);
+        vffs_reader_close(rd);
+        // Defaults (null options): two logs, random UUID.
+        assert_eq!(vffs_mkfs(path.as_ptr(), ptr::null()), VFFS_OK, "{}", last_error());
+        let bad = VffsMkfsOptions { seg_size: 1000, ..opt };
+        assert_eq!(vffs_mkfs(path.as_ptr(), &bad), VFFS_EFORMAT);
+    }
+    let vol = vffs::Volume::open(FileDev::open(&p, false).unwrap()).unwrap();
+    let sb = vol.superblock();
+    assert_eq!((sb.logs.len(), sb.seg_size, sb.pad_unit), (2, 4 << 20, 4096));
+    assert_ne!(sb.vol_uuid, [0; 16]);
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -20,7 +20,7 @@ use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use vffs::format::{FType, StreamInfo, StreamKind};
-use vffs::{FileDev, Frame, Recorder, Volume, WriterConfig};
+use vffs::{FileDev, Frame, MkfsOptions, Recorder, Volume, WriterConfig};
 use vffs_view::{Clip, ClipSpec, Logs};
 
 // ---------------------------------------------------------------------------
@@ -147,6 +147,28 @@ pub struct VffsClipInfo {
     pub open_ended: u8,
 }
 
+/// Volume layout for `vffs_mkfs`. Zero fields take the defaults.
+#[repr(C)]
+pub struct VffsMkfsOptions {
+    /// Segment size in bytes: a power of two, 64 KiB to 256 MiB; match the
+    /// card's erase unit. 0 = 4 MiB.
+    pub seg_size: u32,
+    /// Commit padding unit: a power of two, 512 to 4096. 0 = 4096.
+    pub pad_unit: u32,
+    /// Number of logs, at most 8. 0 = two logs, "sub" (41%) and "main" (59%).
+    pub nlogs: u32,
+    /// `nlogs` log names (NUL-terminated, at most 48 bytes) and weights;
+    /// segments are split between logs in proportion to weight.
+    pub log_names: *const *const c_char,
+    pub log_weights: *const u32,
+    /// Volume UUID; all zero = random.
+    pub vol_uuid: [u8; 16],
+    /// Creation time, ns since the Unix epoch; 0 = now.
+    pub created_ns: u64,
+    /// 1 = discard all log segments first (best effort).
+    pub discard: u8,
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -238,6 +260,68 @@ pub extern "C" fn vffs_last_error() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn vffs_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
+}
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+fn random_uuid() -> Res<[u8; 16]> {
+    let mut u = [0u8; 16];
+    let f = std::fs::File::open("/dev/urandom").map_err(|e| (VFFS_EIO, format!("/dev/urandom: {e}")))?;
+    std::io::Read::read_exact(&mut &f, &mut u).map_err(|e| (VFFS_EIO, format!("/dev/urandom: {e}")))?;
+    u[6] = (u[6] & 0x0f) | 0x40; // RFC 4122 v4
+    u[8] = (u[8] & 0x3f) | 0x80;
+    Ok(u)
+}
+
+/// Format a device or an existing image file (its size is the volume's).
+/// `opt` may be null for the defaults. Destroys what the device held.
+///
+/// # Safety
+/// `path` is a NUL-terminated string; `opt` is null or valid, with
+/// `log_names` and `log_weights` valid for `nlogs` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vffs_mkfs(path: *const c_char, opt: *const VffsMkfsOptions) -> i32 {
+    guard32(|| {
+        // SAFETY: caller contract.
+        let path = unsafe { path_arg(path)? };
+        // SAFETY: caller contract.
+        let o = unsafe { opt.as_ref() };
+        let uuid = match o.map(|o| o.vol_uuid) {
+            Some(u) if u != [0; 16] => u,
+            _ => random_uuid()?,
+        };
+        let created = match o.map_or(0, |o| o.created_ns) {
+            0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64),
+            t => t,
+        };
+        let mut m = MkfsOptions::new(uuid, created);
+        if let Some(o) = o {
+            if o.seg_size != 0 {
+                m.seg_size = o.seg_size;
+            }
+            if o.pad_unit != 0 {
+                m.pad_unit = o.pad_unit;
+            }
+            m.discard = o.discard != 0;
+            if o.nlogs != 0 {
+                if o.log_names.is_null() || o.log_weights.is_null() {
+                    return Err(inval("null log_names or log_weights"));
+                }
+                m.logs.clear();
+                for i in 0..o.nlogs as usize {
+                    // SAFETY: caller contract: valid for nlogs entries.
+                    let (name, w) = unsafe { (*o.log_names.add(i), *o.log_weights.add(i)) };
+                    // SAFETY: caller contract.
+                    let name = unsafe { path_arg(name) }.map_err(|_| inval("bad log name"))?;
+                    m.logs.push((name.to_owned(), w));
+                }
+            }
+        }
+        let dev = FileDev::open(path, true).map_err(|e| (VFFS_EIO, format!("opening {path}: {e}")))?;
+        vffs::mkfs(&dev, &m).map(|_| ()).map_err(vffs_err)
+    })
 }
 
 // ---------------------------------------------------------------------------

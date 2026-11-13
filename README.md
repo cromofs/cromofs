@@ -48,6 +48,8 @@ vffs mount vol.img /mnt/vffs                           # same tree via FUSE (--f
 
 C API: `cargo build --release -p vffs-capi` builds `libvffs_capi.a` / `.so` with the header `crates/vffs-capi/include/vffs.h` (recording: open, set_stream, append, commit, close; playback: ranges, clip by time, size, read any byte range). Example: `crates/vffs-capi/examples/smoke.c` (link with `-lpthread -ldl -lm` on Linux).
 
+C port: `make -C c` builds `c/build/libvffs.a`, the same library in plain C99 (plus POSIX) behind the same header, for toolchains without Rust. It writes and reads byte-for-byte what the Rust library does; see [`c/README.md`](c/README.md).
+
 Options: `--seg-size` (match the card's allocation unit, default 4M), `--log NAME:WEIGHT` (repeatable; default `sub:41 main:59`), `--discard`.
 
 ## License
