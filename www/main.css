@@ -5,10 +5,14 @@
 	}
 }
 
+h1 {
+	display: flex;
+	align-items: center;
+	gap: 0.3em;
+}
+
 h1 img {
-	height: 1em;
-	vertical-align: -0.1em;
-	margin-right: 0.3em;
+	height: 1.2em;
 }
 
 code {
