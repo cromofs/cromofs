@@ -18,6 +18,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Every `spec:` tag in tests names a rule that exists in SPEC.md; prints untested rules.
+      - run: python3 scripts/spec-coverage.py
 
   crash-suite:
     # More seeds of the randomized crash-injection tests (docs/implementation.md).

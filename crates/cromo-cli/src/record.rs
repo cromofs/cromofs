@@ -351,7 +351,7 @@ impl<D: BlockDev> Rec<D> {
             *last = wall;
             let f = Frame { track_id: h.track, ftype: h.ftype, pts: h.pts, dts: h.dts, wall_ns: wall, data: &h.data };
             self.rec.append(h.log, &f)?;
-            // DESIGN §0: commit every T, plus early after each keyframe.
+            // SPEC R5.5: commit every T, plus early after each keyframe.
             self.want_commit |= h.ftype == FType::Key;
             if self.want_commit || wall.saturating_sub(self.last_commit) >= self.commit_ns {
                 self.rec.commit()?;

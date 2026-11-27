@@ -1,6 +1,8 @@
 # CromoFS Specification
 
-Status: **what is built (v1)**. Code and tests must match this file. Why things are this way: [RATIONALE.md](RATIONALE.md). How it is built and tested: [docs/implementation.md](docs/implementation.md). Not yet built: [docs/proposals/](docs/proposals/README.md). Unresolved: [docs/open-questions.md](docs/open-questions.md). Goals: `CLAUDE.md`.
+Status: **what is built (v1)**. Code and tests must match this file. Each rule (**R*s*.*n***) and invariant (**I*n***) is one requirement; tests name the rules they check with a `spec:` comment, and `scripts/spec-coverage.py` (run in CI) lists each rule's tests and every rule that has none. Why: [RATIONALE](RATIONALE.md), by section. How it is built and tested: [docs/implementation.md](docs/implementation.md). Not yet built: [docs/proposals/](docs/proposals/README.md). Unresolved: [docs/open-questions.md](docs/open-questions.md). Goals: `CLAUDE.md`.
+
+Conventions: *must* is a requirement; text in *italics* or marked "Note" is explanation. `S` = segment size, `P` = pad unit (4 KiB), `T` = commit interval, `R` = a log's write rate.
 
 ## 0. Decisions summary
 
@@ -18,15 +20,17 @@ Status: **what is built (v1)**. Code and tests must match this file. Why things 
 | Time lookup               | **In-RAM segment index** built in the background after mount. It handles clock steps via epochs (§8)                                                                        |
 | Superblocks               | Two immutable copies (first and last segment), written only by `mkfs`                          |
 | Bad segments              | Abandon, best-effort discard, continue. `seg_seq` is not tied to position (§7.3)                                                                                            |
-| Power-fail signal         | Optional hook: stop issuing new writes, attempt one flush. Correctness never depends on it                                                                                  |
+| Power-fail signal         | None in v1: correctness never depends on one (a hook is an open gap, [open questions](docs/open-questions.md))                          |
 | License                   | MIT. It is GPL-compatible, so a future kernel port can include the code                                                                                                    |
 | Out of scope for v1       | Protected clips, FEC, kernel module, cache-disable via CMD49; everything under [`docs/proposals/`](docs/proposals/)                                                 |
 
 ## 1. Model
 
+CromoFS is a set of circular logs on a raw block device, not a general-purpose filesystem.
+
 ### Terms (aligned with Media over QUIC)
 
-CromoFS uses MoQ's names for media, so tracks and frames map one-to-one onto MoQ when they are streamed ([proposal 008](docs/proposals/008-moq-streaming.md)). Storage terms MoQ has no equivalent for stay CromoFS's own.
+Media terms are MoQ's, so tracks and frames map one-to-one onto MoQ ([proposal 008](docs/proposals/008-moq-streaming.md)); storage terms are CromoFS's own.
 
 | Term | Meaning | MoQ |
 |---|---|---|
@@ -39,26 +43,24 @@ CromoFS uses MoQ's names for media, so tracks and frames map one-to-one onto MoQ
 | **log** | A ring of segments with its own retention; holds one or more tracks | (none: storage) |
 | **segment** | One allocation unit of a log, written once front to back | (none: storage) |
 
-CromoFS is a **set of circular logs on a raw block device**, not a general-purpose filesystem.
+### Rules
 
-- Space is reclaimed only by overwriting the oldest segment. There is **no garbage collection, no compaction, no allocation map**.
-- There is **no mutable metadata**: no checkpoint, journal, or inode table. All state is derived at mount time from self-describing segment headers and records. Directory records (§7.5) only shorten that derivation: they are ordinary append-only records, written once, and readers may ignore them.
-- Writes are strictly sequential and append-only within each log. Every segment is written front to back, completely. Committed data is never rewritten in place.
+- **R1.1** Space is reclaimed only by overwriting a log's oldest segment. There is no garbage collection, compaction or allocation map.
+- **R1.2** There is no mutable metadata (no checkpoint, journal or inode table). All state is derived at mount from segment headers and records.
+- **R1.3** Directory records (§7.5) only shorten that derivation: they are append-only, written once, and a reader that ignores them gets the same result.
+- **R1.4** Within a log, writes are sequential and append-only, every segment is written front to back completely, and committed data is never rewritten in place.
 
 ### Invariants
 
-These are what the tests ([implementation](docs/implementation.md)) must check.
+Checked after every crash by the crash suite (`crates/cromo/tests/crash.rs`).
 
-- **I1** After a crash, every committed record is recovered, absent media corruption, unless its segment has been reclaimed. A segment counts as reclaimed once the writer has begun overwriting it, even if that overwrite was not yet committed: a ring destroys its oldest data before the replacement is durable.
-- **I2** Recovery never yields a record that was not written in that form (checked by CRCs, the `prev_crc` chain, `seg_seq` and `vol_uuid`).
-- **I3** Per log, the recovered records appear in write order: a subsequence of what was written. Uncommitted records may survive a crash partially and with gaps, never out of order.
-
+- **I1** After a crash, every committed record is recovered, absent media corruption, unless its segment has been reclaimed. A segment counts as reclaimed once the writer has begun overwriting it, even if that overwrite was not committed.
+- **I2** Recovery never yields a record that was not written in that form (CRCs, the `prev_crc` chain, `seg_seq`, `vol_uuid`).
+- **I3** Per log, recovered records appear in write order: a subsequence of what was written. Uncommitted records may survive partially and with gaps, never out of order.
 - **I4** No byte of committed data is rewritten until its segment is reclaimed.
-- **I5** Every device write is `P`-aligned and goes either to the log's open segment, at or after the previous write offset, or to the summary block of a segment the log closed earlier (§6, deferred summaries).
+- **I5** Every device write is `P`-aligned and goes either to the log's open segment, at or after the previous write offset, or to the summary block of a segment the log closed earlier (§6, deferred summary).
 - **I6** Mount and all read paths perform no writes.
 - **I7** Host WAF (device bytes written / payload bytes) ≤ `1 + (P/2)/(R·T) + ε`, where ε covers headers.
-
-`crates/cromo/tests/crash.rs` checks I1–I3, I5 and I6 over randomized workloads with crashes, both between operations and mid-operation (a power cut after N device writes). After every crash it also checks the segment index and time lookups (§8–§9) against a brute-force scan. It also has a deterministic test for stale records resurrected after a resume (§7.2).
 
 ## 2. Volume layout
 
@@ -66,18 +68,15 @@ These are what the tests ([implementation](docs/implementation.md)) must check.
 | SB0 (1 seg) | log 0 segs ... | log 1 segs ... | ... | SB1 (1 seg) |
 ```
 
-- **Superblocks** SB0 and SB1 are identical copies, written **only by `mkfs`**, and occupy one segment each so everything stays aligned. Mount uses the first one that validates.
-- Each **log** is a contiguous range of segments with its own ring. A log is the unit of retention.
-- **Default configuration** (`mkfs`: `sub:41 main:59`):
-  - **log 0** `sub`: low-res video (track 0) and audio (track 1), the longest retention
-  - **log 1** `main`: main video
+- **R2.1** Segment `k` starts at byte `k·S`. SB0 is segment 0, SB1 the last whole segment, and the logs' segments lie between them.
+- **R2.2** SB0 and SB1 are identical and written only by `mkfs`. Mount uses the first that validates.
+- **R2.3** Each log is a contiguous range of segments (`first_seg`, `nsegs`) with its own ring; the log is the unit of retention.
+- **R2.4** All logs of a volume share one device, one commit and one flush.
+- **R2.5** Default `mkfs` layout (`sub:41 main:59`): log 0 `sub` holds low-res video (track 0) and audio (track 1); log 1 `main` holds main video. ([proposal 003](docs/proposals/003-audio-log.md) moves audio to its own log.)
+- **R2.6** `mkfs` writes only the superblocks, zeros over the rest of the first 64 KiB and over the tail past the last whole segment, and optionally discards (`BLKDISCARD`) all segments as an FTL hint. It writes nothing else into log segments.
+- **R2.7** Correctness never depends on erased contents: a header from a previous format is rejected by `vol_uuid`.
 
-  [proposal 003](docs/proposals/003-audio-log.md) moves audio to a log of its own.
-
-  Logs share one device, one commit coordinator and one flush.
-- `mkfs` writes only the superblocks, plus zeros over the rest of the first 64 KiB and the unused tail past the last whole segment. It may also discard (`BLKDISCARD`) all segments as an FTL hint. Log segments are otherwise untouched: correctness never depends on erased contents, because data from a previous format is rejected by `vol_uuid`.
-
-### Superblock (in block 0 of its segment)
+### Superblock (block 0 of SB0 and SB1)
 
 | Off | Field | Type | Notes |
 |---|---|---|---|
@@ -95,7 +94,9 @@ These are what the tests ([implementation](docs/implementation.md)) must check.
 | 56 | created_ns | u64 | |
 | 64 | logs[8] | 64 B each | `log_id u16, rsvd u16, first_seg u32, nsegs u32, rsvd u32, name [u8;48]` |
 
-Every magic begins with the bytes `41 30` ("A0"): 0x4130, as in 4130 chromoly steel, so a CromoFS structure is recognizable in any hex dump. All integers are little-endian. Structs are fixed-layout (`#[repr(C)]` with `zerocopy`), and every header is CRC32C-checked.
+- **R2.8** Every magic begins with the bytes `41 30` ("A0"). All integers are little-endian; structures are fixed-layout.
+- **R2.9** Every header (superblock, segment header, record header, summary) carries a CRC32C, and decoders reject a structure whose magic, CRC, version or field ranges are wrong, without panicking on any input.
+- **R2.10** A superblock is valid only if `version` = 1, `incompat` = 0, `sector_size` = 512, `S` is a power of two in [64 KiB, 256 MiB], `P` is a power of two in [512 B, 4 KiB], 1 ≤ `nlogs` ≤ 8, log `i` has `log_id = i` and at least 2 segments, and the logs lie in order between SB0 and SB1 without overlap.
 
 ## 3. Segment format
 
@@ -104,7 +105,7 @@ Every magic begins with the bytes `41 30` ("A0"): 0x4130, as in 4130 chromoly st
   ^ 0                                               data ends ^      ^ S − 4 KiB
 ```
 
-The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer writes the header block alone and flushes (§6, header barrier), fills the data area completely (§3.4), and writes the summary after the next flush (§6, deferred summary).
+- **R3.1** The data area is `[4 KiB, S − 4 KiB)`; records are 8-byte aligned.
 
 ### 3.1 Segment header
 
@@ -126,11 +127,12 @@ The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer 
 | 64 | tracks[16] | 48 B each | `last_kf: Ptr`, `last_rap: Ptr`, in effect at segment start |
 | 832 | rsvd | | zero to 4095 ([proposal 002](docs/proposals/002-superblock-recovery.md) reserves 1024..1599 for a superblock copy) |
 
-`Ptr` (24 B) = `seg_idx u32, offset u32, seg_seq u64, pts i64`. `seg_seq` starts at 1, so an all-zero `Ptr` means none. It is valid only if the segment at `seg_idx` still carries `seg_seq`. `offset` points to the record's first fragment.
+`Ptr` (24 B) = `seg_idx u32, offset u32, seg_seq u64, pts i64`.
+
+- **R3.2** `seg_seq` starts at 1 per log, strictly increases, is never reused, and is not tied to position.
+- **R3.3** A `Ptr` is valid only if the segment at `seg_idx` still carries `seg_seq`. An all-zero `Ptr` means none. `offset` points at the record's first fragment.
 
 ### 3.2 Record
-
-The record header is 64 bytes:
 
 | Off | Field | Type | Notes |
 |---|---|---|---|
@@ -150,19 +152,19 @@ The record header is 64 bytes:
 | 56 | payload_crc | u32 | CRC32C of this fragment's payload |
 | 60 | total_len | u32 | Full payload length (same in every fragment) |
 
-- **Payload**: one access unit (video frame or audio frame) or a TRACK_INFO blob. CromoFS is codec-agnostic and never parses bitstreams.
-- **ftype** comes from the publisher, which takes it from encoder metadata:
-  - `KEY`: IDR or keyframe
-  - `SEEK_P`: references only the GOP keyframe or a long-term reference
-  - `OTHER`: any other frame (audio frames use `OTHER`)
-- **TRACK_INFO** (`INFO`): `track_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes. The encoded size is ≤ 2 KiB per track.
-- **Payload conventions** (`cromo-media`; CromoFS itself never looks inside payloads):
-  - video `avc1` / `hvc1`: one access unit per record, as NAL units with 4-byte big-endian length prefixes (the MP4 sample format). Parameter sets live out of band in the extradata (`avcC` / `hvcC`); when they change, the publisher writes a new TRACK_INFO. AUDs are dropped. pts and dts in a 90 kHz timebase.
-  - audio `mp4a` (AAC): one raw AAC frame per record (no ADTS header); extradata is the AudioSpecificConfig; timebase = sample rate.
-  - Opus (`Opus`, extradata = OpusHead) and VP8/VP9/AV1/AV2 video are reserved for a later milestone (see [implementation](docs/implementation.md), Later); the tools don't ingest them yet.
-- **PAD**: a header with `len` covering the gap to the next `P` boundary. If the gap is under 64 bytes, the pad extends to the following boundary. Any trailing gap under 64 bytes at the end of the data area is zero-filled.
+- **R3.4** A record's `seg_seq` equals its segment header's, `rec_idx` counts from 0 within the segment, and `prev_crc` is the previous record's `hdr_crc` (the segment header's CRC for record 0).
+- **R3.5** Payloads are opaque: CromoFS never parses them.
+- **R3.6** `ftype` comes from the publisher: `KEY` for an IDR or keyframe, `SEEK_P` for a frame that references only the GOP keyframe or a long-term reference, `OTHER` for any other frame (audio uses `OTHER`).
+- **R3.7** `TRACK_INFO` (`INFO`: track id, kind, codec fourcc, timebase, width/height or rate/channels, extradata; ≤ 2 KiB per track) is written as the first records of every segment and again whenever a track's configuration changes.
+- **R3.8** `PAD` covers the gap to the next `P` boundary; a gap under 64 bytes extends the pad to the following boundary; a trailing gap under 64 bytes at the end of the data area is zero-filled.
 
-### 3.3 Segment summary (at offset `S − 4 KiB`, written after the next flush)
+Note: payload conventions used by `cromo-media` and the tools, not checked by the filesystem:
+
+- video `avc1` / `hvc1`: one access unit per record, as NAL units with 4-byte big-endian length prefixes (the MP4 sample format). Parameter sets live out of band in the extradata (`avcC` / `hvcC`); when they change, the publisher writes a new TRACK_INFO. AUDs are dropped. pts and dts in a 90 kHz timebase.
+- audio `mp4a` (AAC): one raw AAC frame per record (no ADTS header); extradata is the AudioSpecificConfig; timebase = sample rate.
+- Opus (`Opus`, extradata = OpusHead) and VP8/VP9/AV1/AV2 video are reserved for a later milestone (see [implementation](docs/implementation.md), Later); the tools don't ingest them yet.
+
+### 3.3 Segment summary (at `S − 4 KiB`)
 
 | Off | Field | Type |
 |---|---|---|
@@ -177,46 +179,39 @@ The record header is 64 bytes:
 | 36 | hdr_crc | u32 | CRC of this segment's header. Binds the summary to it: after a reformat, seqs restart at 1 in segment 0, so a stale summary from the previous volume has the right `seg_seq` at the right position |
 | 40 | raps[] | 24 B each: `offset u32, track_id u8, ftype u8, rsvd u16, pts i64, t_key i64` (≤ 168 entries) |
 
-The RAP table lists every `KEY` and `SEEK_P`; audio isn't indexed. If the table overflows, it is truncated and readers scan. A segment whose summary is missing or invalid (the head segment, or a torn one) is scanned.
+- **R3.9** A summary is valid only for the segment header whose CRC it carries in `hdr_crc`.
+- **R3.10** The RAP table lists every `KEY` and `SEEK_P` in the segment (audio is not indexed). If it overflows, it is truncated and flagged `TRUNCATED`.
+- **R3.11** A segment whose summary is missing, invalid or truncated (for RAP lookups) is scanned instead.
 
 ### 3.4 Fragmentation
 
-A record that doesn't fit in the remaining data area is split. The first part goes in this segment with `FRAG_FIRST`, and the rest continues at the start of the next segment's data area, after its header and TRACK_INFO records, with `FRAG_MID` and `FRAG_LAST`.
-
-- Readers reassemble fragments by `(track_id, pts)` across consecutive segments. A fragment whose predecessor was reclaimed or lost is dropped.
-- `Ptr` and RAP offsets always point at `FRAG_FIRST`.
+- **R3.12** A record that does not fit in the remaining data area is split: `FRAG_FIRST` in this segment, then `FRAG_MID`/`FRAG_LAST` at the start of the next segment's data area, after its header and `TRACK_INFO` records. Every segment's data area is therefore filled completely.
+- **R3.13** Readers reassemble fragments by `(track_id, pts)` across consecutive segments and drop a fragment whose predecessor was reclaimed or lost.
+- **R3.14** `Ptr` and RAP offsets always point at `FRAG_FIRST`.
 
 ## 4. Tracks and logs
 
-- Audio is recorded **once**, as track 1 of log 0 (`sub`), alongside the longest-retained video tier; [proposal 003](docs/proposals/003-audio-log.md) moves it to a log of its own.
-- Tracks within a log are interleaved in arrival order. At most 16 tracks per log and 8 logs per volume.
+- **R4.1** Audio is recorded once, as track 1 of log 0 (`sub`), however many video tiers there are.
+- **R4.2** Tracks within a log are interleaved in arrival order. A log has at most 16 tracks; a volume at most 8 logs.
 
-Sizing and endurance: see [RATIONALE](RATIONALE.md#4-tracks-and-logs).
+Sizing and endurance: [RATIONALE](RATIONALE.md) §4.
 
 ## 5. Write path
 
 ```
-publishers ──append(track, ftype, pts, dts, wall_ns, bytes)──▶ LogWriter[log]  (RAM buffer)
-                                                                   │
-                         CommitCoordinator (every T, or after KEY) ┘──▶ pwrite (O_DIRECT, aligned) ──▶ flush
+caller ──append(log, track, ftype, pts, dts, wall_ns, bytes)──▶ LogWriter[log]  (RAM buffer)
+                                                                  │
+                         Recorder::commit (every T, or after KEY) ┘──▶ pwrite (O_DIRECT, aligned) ──▶ flush
 ```
 
-- **`LogWriter`** owns one log's open segment and keeps in RAM:
-  - the write offset;
-  - `last_kf`/`last_rap` per track;
-  - the open segment's RAP list;
-  - the track configs;
-  - the clock state (§8).
+- **R5.1** A `LogWriter` owns one log's open segment and keeps in RAM its write offset, `last_kf`/`last_rap` per track, the open segment's RAP list, the track configurations and the clock state (§8).
+- **R5.2** It serializes records into an aligned buffer and writes full chunks (256 KiB by default) as they fill.
+- **R5.3** On entering a segment it writes the header (§6, R6.3) and the `TRACK_INFO` records; at the end of the data area it fragments (R3.12); when the data area is full it closes the segment (summary: R6.4).
+- **R5.4** `Recorder::commit` pads each log to `P` and writes its remaining buffer, then issues one `flush()`, then writes the deferred summaries (R6.4).
+- **R5.5** The caller decides when to commit; `cromo record` commits every `T` (1 s) and after each `KEY`.
+- **R5.6** A `Recorder` owns all of a volume's `LogWriter`s and is single-threaded: its owner calls `append` and `commit`. It never silently drops a frame: a frame it cannot store is an error, and data dropped by an abandoned segment (R7.10) is counted.
 
-  It serializes records into an aligned buffer and writes out full 256 KiB chunks as they fill. It also writes the segment header and TRACK_INFO records on segment entry, fragments records at the boundary, and writes the summary when the data area is full.
-- **`CommitCoordinator`** runs one commit per device:
-  1. for each log: pad to `P`, then write the remaining buffer;
-  2. issue a single `flush()`;
-  3. advance each log's `durable_upto` (a `(seg_seq, rec_idx)` per log) and wake any waiters.
-- **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Publishers hand frames over through a bounded channel. If the channel fills, the publisher is told (it may drop or block); CromoFS never silently drops frames.
-- **Power-fail hook (optional)**: `power_fail()` stops new device writes immediately, makes one best-effort commit within a deadline, then refuses further writes.
-
-### Recorder (`cromo record`, M4) *(to be replaced by `cromod`, [proposal 004](docs/proposals/004-cromod.md))*
+### Test recorder (`cromo record`) *(to be replaced by `cromod`, [proposal 004](docs/proposals/004-cromod.md))*
 
 TS ingest is not part of the product interface; publishers write frames to `cromod`. This section describes the current test recorder until `cromod` and its test client replace it (with `e2e-record.sh` and `soak.sh` ported to the client).
 
@@ -231,113 +226,75 @@ A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream o
 
 ## 6. Commit and durability
 
-- The card has a volatile write cache (A2), so data is durable only after `flush()`. On Linux, `flush()` = `fdatasync()` on the block device, which becomes REQ_PREFLUSH and then an SD cache flush. To verify on target kernels: whether the kernel enables the SD cache at all. If it doesn't, writes are durable on completion and flush is a no-op, which is also correct.
-- **Never rewrite the partial tail block.** Pad forward with PAD. The space after a commit's PAD is where the next commit starts.
-- **Header barrier.** On opening a segment, the writer writes the 4 KiB header block on its own and flushes before any record goes into the segment. (Why: [RATIONALE §6](RATIONALE.md#6-commit-and-durability).)
-- **Deferred summary.** A closed segment's summary is written only after the next flush (the next commit). If a crash comes first, the segment simply has none and readers scan it. (Why: [RATIONALE §6](RATIONALE.md#6-commit-and-durability).) If the ring wraps onto the segment before the summary is written, it is dropped. Briefly, this leaves two AUs open per log (the closed one's last block and the new one), which SD cards handle. `Recorder::close` flushes once more so the last summaries are durable on a clean shutdown.
-- **Clock and segment boundaries.** `append` closes a full segment *before* ticking the clock for the new frame, so the summary's `t_last` and `epoch_last` describe the segment's own records. It opens the next segment *after* the tick, so `t_first` is the new frame's time.
-- Host WAF from padding is `1 + (P/2)/(R·T)`. At 1 s and 4 KiB: 8 Mb/s → 1.002, 1 Mb/s → 1.016.
-- **Metrics**: flush latency (p50/p99/max), commit bytes, pad bytes, achieved host WAF.
+## 6. Commit and durability
+
+- **R6.1** Data is durable only after `flush()` (the card has a volatile write cache). On Linux, `flush()` is `fdatasync()` on the block device.
+- **R6.2** The writer never rewrites a partially written block: a commit pads forward with `PAD`, and the next commit starts after the pad.
+- **R6.3** **Header barrier:** on entering a segment, the writer writes the 4 KiB header block alone and flushes before any record goes into the segment. ([RATIONALE](RATIONALE.md) §6.)
+- **R6.4** **Deferred summary:** a closed segment's summary is written only after the next flush. If the ring wraps onto the segment first, the summary is dropped. Closing the recorder flushes once more so the last summaries are durable. ([RATIONALE](RATIONALE.md) §6.)
+- **R6.5** `append` closes a full segment before advancing the clock for the new frame, and opens the next segment after it, so a summary's `t_last`/`epoch_last` describe its own records and the next header's `t_first` is the new frame's time.
+- **R6.6** Metrics: flush latency (p50/p99/max), commit bytes, pad bytes, achieved host WAF.
+
+Note: host WAF from padding is `1 + (P/2)/(R·T)`; at 1 s and 4 KiB, 8 Mb/s → 1.002, 1 Mb/s → 1.016 (I7).
 
 ## 7. Mount and recovery
 
-Mount is read-only (I6). For each log:
+- **R7.1** Mount is read-only (I6) and runs per log.
 
 ### 7.1 Classify segments
 
-When probing segment `i`, read and classify its header:
-- `CUR(seq)`: valid, matching `vol_uuid` and `log_id`, `seg_idx == i`.
-- `NONE`: readable but not a valid header for this volume and log (never written, a previous format, or garbage).
-- `ERR`: I/O error.
+Probing segment `i` reads its header and classifies it as `CUR(seq)` (valid, matching `vol_uuid` and `log_id`, `seg_idx == i`), `NONE` (readable but not a valid header for this volume and log) or `ERR` (I/O error).
+
+- **R7.2** Probing classifies every segment as exactly one of `CUR`, `NONE`, `ERR`.
 
 ### 7.2 Find the head
 
-1. **Find `s0`** = `seg_seq` of segment 0. If segment 0 is `NONE` or `ERR`, probe forward to the first `CUR`. If there is none at all, the log is empty and the head is segment 0, offset 4 KiB.
-2. **Binary search.** The predicate `P(i) := CUR(i) ∧ seq(i) ≥ s0` is monotone. Segments up to the head were written in the current lap, after segment 0, so their seq ≥ s0. Segments after the head date from the previous lap or were never written, so their seq < s0 or they are `NONE`. On `ERR`, re-probe at `i+1`, `i+2`, …
-3. **Verify** by scanning up to `K = 8` headers past the candidate. If any is `CUR` with a higher seq, move the head forward and repeat. This covers abandoned segments that still hold stale headers (§7.3).
-4. **Find the end of valid data in the head segment.** Scan records from 4 KiB, accepting each only if:
-   - `hdr_crc` is OK,
-   - `seg_seq` matches,
-   - `rec_idx` is sequential,
-   - `prev_crc` equals the previous record's `hdr_crc` (the **chain**),
-   - `payload_crc` is OK.
+- **R7.3** `s0` is the `seg_seq` of segment 0, or of the first `CUR` segment after it if segment 0 is `NONE` or `ERR`. A log with no `CUR` segment is empty: its head is segment 0, offset 4 KiB.
+- **R7.4** The head is the last segment satisfying `CUR(i) ∧ seq(i) ≥ s0`, found by binary search (re-probing `i+1`, `i+2`, … on `ERR`), then verified by scanning up to `K = 8` headers past it and moving forward to any `CUR` with a higher seq.
+- **R7.5** The end of valid data in the head segment is the first record, scanning from 4 KiB, that fails any of: `hdr_crc`, matching `seg_seq`, sequential `rec_idx`, `prev_crc` equal to the previous record's `hdr_crc`, `payload_crc`. ([RATIONALE](RATIONALE.md) §7.2, the chain.)
+- **R7.6** The writer resumes at that end itself, not at the next aligned offset: its first write re-emits the valid bytes `[align_down(end, P), end)` together with new records. ([RATIONALE](RATIONALE.md) §7.2.)
+- **R7.7** From the head segment's scan, recovery rebuilds the RAP list, `last_kf`/`last_rap`, the track configurations (from the previous segment if the head has no `INFO`) and the clock: the epoch is the header's plus the number of `t_key` decreases among the records.
+- **R7.8** If the head segment is full and its summary missing, the first write after mount writes the summary; if present, the next write opens the next segment. Mount itself never writes.
+- **R7.9** The tail is the oldest `CUR` segment: head + 1 when the ring is full, otherwise the first `CUR`.
 
-   Stop at the first failure. Everything after it postdates the last flush. (Why the chain: [RATIONALE §7.2](RATIONALE.md#72-find-the-head).)
-
-5. **Resume at `end` itself**, not at the next aligned offset. The first write after mount re-emits the valid bytes `[align_down(end, P), end)` together with new records. (Why: [RATIONALE §7.2](RATIONALE.md#72-find-the-head).)
-
-   Also rebuild the RAP list, `last_kf`/`last_rap`, the track infos and the clock from the scan:
-   - The epoch is the header's epoch plus the number of `t_key` decreases among the records.
-   - If the head segment has no INFO records, track infos are taken from the previous segment.
-
-   **If the head segment is full but its summary is missing**, the summary is written on the first write after mount. If the summary is present, the next write opens the next segment. Mount itself never writes (I6).
-6. **Tail**: the oldest `CUR` segment. That's head + 1 when the ring is full; otherwise the first `CUR`.
-
-Cost: O(log n) header reads, plus K, plus one segment scan (≤ `S`).
+Note: cost is O(log n) header reads, plus K, plus one segment scan (≤ `S`).
 
 ### 7.3 Bad segments
 
-On a write error, the writer retries once, then **abandons** the segment:
-1. best-effort discard of it;
-2. move to the next segment with `seg_seq + 1`;
-3. emit `segment_abandoned` and increase a counter.
-
-Buffered, not yet written data for the abandoned segment is dropped (`dropped_bytes`). It is at most one commit interval or one chunk. If more than K segments in a row fail, the writer reports `DeviceFailed`.
-
-**Live window:** the writer always advances segment index and `seg_seq` together, including on abandonment. A log of n segments therefore holds live seqs only in `(head_seq − n, head_seq]`. Readers ignore headers older than that: such a segment's overwrite was lost in a crash, and its remaining content was already reclaimed. Without this rule, reclaimed frames could reappear depending on where the ring walk starts.
-
-A summary is valid only for the header whose CRC it carries (§3.3).
-
-Readers treat non-`CUR` or out-of-sequence segments as holes. Because `seg_seq` isn't tied to position, skipping is safe; the verification scan in §7.2 step 3 tolerates abandoned segments that still carry stale headers, up to K in a row. A write-protect error (the card is worn out, §10) is different: it puts the volume into read-only mode.
+- **R7.10** On a write error the writer retries once, then abandons the segment: best-effort discard, move to the next segment with `seg_seq + 1`, count it (`abandoned_segments`). Buffered data for the abandoned segment is dropped (`dropped_bytes`; at most one commit interval or chunk). More than `VERIFY_WINDOW` (8) abandoned segments in a row is `DeviceFailed`.
+- **R7.11** The writer advances segment index and `seg_seq` together, including on abandonment, so a log of `n` segments holds live seqs only in `(head_seq − n, head_seq]`. Readers ignore headers outside that window.
+- **R7.12** Readers treat non-`CUR` and out-of-sequence segments as holes.
+- **R7.13** A write-protect error (the card is worn out, §10) makes the volume read-only: recording stops, playback continues.
 
 ### 7.4 Background index build
 
-After mount, a background task reads every segment's header and summary (about 2 × 4 KiB per segment) and builds the **segment index** (§8). Writing can start immediately. Time queries wait for the index or fall back to on-disk binary search when only one epoch exists. The index costs ~48 B per segment: 3 MB for 250 GB at 4 MiB, and 12 MB for 1 TB.
+- **R7.14** After mount, a background task builds the segment index (§8) from every segment's header and summary (about 2 × 4 KiB read per segment); writing can start immediately, and time queries wait for the index or, with a single epoch, binary-search on disk.
+- **R7.15** A segment is scanned instead of read from its header and summary when it has no valid summary, its summary spans an epoch change (`epoch ≠ epoch_last`), its RAP table is truncated (RAP lookups only), or it starts an epoch span or is a log's first segment (`t_first` is only a lower bound).
+- **R7.16** `LogReader::refresh` catches up with a running writer (find the head, drop reclaimed entries and rescan the new first one, re-index trailing entries without a summary, probe new segments), and the result equals a fresh build. Readers sharing a segment cache evict re-indexed segments.
 
-A segment is **scanned** instead of described by its header and summary when:
-- it has no valid summary (the head, a torn segment, or a summary not yet written; §6);
-- its summary spans an epoch change (`epoch ≠ epoch_last`): summary RAPs carry no epoch;
-- its RAP table is truncated (RAP lookups only);
-- it starts an epoch span, or it is a log's first segment (`t_first = i64::MIN`).
-
-The last rule exists because `t_first` is only a **lower bound** on the first record's time. After a crash that lost a segment's first records, the writer resumes inside that segment. A lower bound is harmless for the binary search, since the RAP walk-back corrects it, but span start times must be exact.
-
-**Refresh** (`LogReader::refresh`) catches up with a running writer without a rebuild: find the head (O(log n) probes), drop entries the ring reclaimed (rescanning the new first entry, which now starts a span), re-index trailing entries that have no summary yet (they may still grow), and probe new segments up to the head. The result equals a fresh build (tested after random write bursts, across laps and epochs). Readers sharing a segment cache evict re-indexed segments.
+Note: the index costs ~48 B per segment (3 MB for 250 GB at 4 MiB). Build times: [RATIONALE](RATIONALE.md) §7.4.
 
 ### 7.5 Directories
 
-Every `dir_every`-th segment (default 128, `seg_seq % dir_every == 0`) starts with a **DIR** record at 4 KiB, before its INFO records. It lists the earlier segments of the log: for each one, the header fields and summary fields the index uses (`seg_idx`, `seg_seq`, header CRC, `epoch`, `t_first`; `t_last`, `epoch_last`, summary flags). That's 48 bytes per entry, so a 128-entry record is 6 KiB, one per 512 MiB of 4 MiB segments, and adds about 0.001% to the host WAF.
-
-- **What a directory lists.** It lists only closed segments whose summary write succeeded, at most `dir_every` of them, oldest first. The record is emitted right after the segment's header-barrier flush (§6), so everything it describes is durable before it is written. After a restart the writer seeds the list by reading the headers and summaries of the segments before the head: at most `dir_every` probes, about 75 ms on the card. Without that, the segments written before a restart would have to be probed one by one.
-- **Cold build** (`LogIndex::build` when the head has `dir_every > 0`):
-  1. Find the head (§7.2).
-  2. Map each live seq to its index; the writer advances them together (§7.3).
-  3. Read each directory segment's header and DIR record in one 12 KiB read.
-  4. Take each live, listed segment from the directory. Probe every other live seq as before: those after the last directory, those written while directories were off, and the directory segments themselves.
-  5. Segments that need a scan are still scanned: span starts, multi-epoch segments, and segments without a summary.
-
-  On the 256 GB card this is about 470 directory reads instead of about 60,000 header and summary reads.
-- **The ring tail is always probed.** The oldest `VERIFY_WINDOW + 2` live seqs never come from a directory. When the writer crashed, it may have begun overwriting them: a torn header, or several when abandoned segments chain up to the limit. Directories written earlier can't know that. (The very first live segment is also always scanned, because it starts a span.)
-- **Same result.** A build from directories equals `LogIndex::build_by_probing` (the full probe). The crash suite checks this on 48-segment logs over several laps, with power cuts and restarts. A deterministic test tears tail headers out of order, and breaking the tail rule makes that test fail.
-
-Directories are immutable and redundant. A torn or missing DIR record (CRC, chain, `rec_idx == 0`) just means probing that range.
+- **R7.17** Every segment whose `seg_seq` is a multiple of `dir_every` (default 128) starts with a `DIR` record at 4 KiB, before its `INFO` records, listing for up to `dir_every` earlier segments of the log (oldest first) `seg_idx`, `seg_seq`, header CRC, `epoch`, `t_first`, `t_last`, `epoch_last` and summary flags (48 B each).
+- **R7.18** A directory lists only closed segments whose summary write succeeded, and is written after the segment's header-barrier flush, so everything it lists is durable before it.
+- **R7.19** After a restart the writer seeds the list from the headers and summaries of the segments before the head (at most `dir_every` probes).
+- **R7.20** A cold build reads each directory segment's header and `DIR` record in one read, takes listed live segments from it, and probes every other live seq; segments that need a scan (R7.15) are still scanned.
+- **R7.21** The oldest `VERIFY_WINDOW + 2` live seqs are always probed, never taken from a directory.
+- **R7.22** A build from directories equals a full probe (`LogIndex::build_by_probing`). A torn or missing `DIR` record just means probing that range.
 
 ## 8. Time
 
-Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be set badly. Plain clamping is unsafe, because a single jump to 2099 would pin all later footage there.
+- **R8.1** `t_key` is the wall clock in ns, per log: a backward step ≤ 2 s is clamped to the previous `t_key`; a larger backward step starts a new epoch (`epoch += 1`, `t_key = wall`); a forward jump > 60 s sets `CLOCK_DISCONT`.
+- **R8.2** Within an epoch `t_key` never decreases, and it decreases exactly where the epoch increments; records do not store the epoch. The first segment of a never-written log has `t_first = i64::MIN`.
+- **R8.3** The segment index (`cromo::LogIndex`, in RAM) holds `(seg_idx, seg_seq, epoch, epoch_last, t_first, t_last, has_summary)` per segment, ordered by `seg_seq`, grouped into epoch spans `(epoch, first, last, t_start, t_end)`; a segment where the clock stepped back belongs to two spans. Each span is binary-searchable by `t_first`.
+- **R8.4** A time lookup returns every match (one per epoch covering `t`), ordered by `seg_seq`.
 
-- **`t_key`** = wall clock in ns, with these rules applied per log:
-  - small backward steps (≤ 2 s) are clamped to `prev_t_key`;
-  - a larger backward step starts a **new epoch** (`epoch += 1`, with `t_key = wall`);
-  - a forward jump > 60 s sets `CLOCK_DISCONT`.
-
-  Inside an epoch, `t_key` never decreases. Equivalently, `t_key` decreases exactly when the epoch increments, so records don't store the epoch: recovery and indexing count the decreases. The first segment of a never-written log has `t_first = i64::MIN`.
-- **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, epoch_last, t_first, t_last, has_summary)` ordered by `seg_seq` (`cromo::LogIndex`). Epochs form contiguous runs, the **epoch spans**: `(epoch, first entry, last entry, t_start, t_end)`. A segment where the clock stepped back belongs to two spans. Each span is binary-searchable by `t_first`.
-- **Lookup** returns **all** matches (one per epoch covering t), ordered by `seg_seq`. Presentation decides how to show them; a [`Playhead`](#playhead) takes the latest unless given an epoch.
+Why epochs: [RATIONALE](RATIONALE.md) §8.
 
 ## 9. Read path
 
-### API (`cromo::LogReader`, M2)
+### API (`cromo::LogReader`)
 
 ```rust
 let vol = Volume::open(dev)?;
@@ -354,11 +311,12 @@ let audio = rd.frames_at_time(&span, t);                    // non-RAP tracks: s
 let info = rd.track_info(rap.pos, track);                 // config in effect at a position
 ```
 
-Positions (`Pos`) are `(seg_seq, offset)`, which is stable and ordered. Everything returning frames re-validates `seg_seq`, so reclaimed segments read as holes, never as wrong data. If a reclaimed RAP leaves no RAP at or before `t` (ring tail), `find_time` returns the first one after `t` in the same epoch.
+- **R9.1** A position (`Pos`) is `(seg_seq, offset)`, stable and ordered.
+- **R9.2** Every read that returns frames re-validates `seg_seq`, so a segment reclaimed meanwhile reads as a hole, never as wrong data; on a mismatch mid-read the reader skips to the new tail.
+- **R9.3** If no RAP is left at or before `t` (ring tail), `find_time` returns the first RAP after `t` in the same epoch.
+- **R9.4** A reader may see records up to the writer's write offset; only data written before the last commit's flush is guaranteed to survive power loss.
 
 ### Playhead (`cromo::Playhead`)
-
-The API for players and transports: a **playhead** on one track of one log returns its frames in decode order (`LogFrame`: track, frame type, pts/dts, wall time `t_key`, epoch, `clock_discont`, payload), plus `lead_in` and `config_changed`. It holds only a position, and each call borrows a `LogReader`, so the reader can be refreshed between calls.
 
 ```rust
 let mut v = Playhead::new(track);
@@ -368,60 +326,37 @@ let mut a = Playhead::new(audio_track);                    // audio in step with
 a.seek_time(&rd, Some(first.frame.epoch), first.frame.t_key);
 ```
 
-- `seek_time(rd, epoch, t)` (`None`: the latest epoch whose span covers `t`) finds the track's first frame in that epoch with `t_key ≥ t`. For a video track (by its `INFO`; without one, a track that has RAPs), decoding starts at the RAP at or before it in log order. At the ring tail that RAP, or the `KEY` a `SEEK_P` depends on, may be gone; then decoding starts at the next RAP in the epoch that can be decoded. Other tracks (audio) start at the frame itself. Frames before `t` are decoder lead-in: the caller decodes them and displays from `t`.
-- A `SEEK_P` start returns its GOP's `KEY` first, flagged `lead_in`; the frames between the two are skipped.
-- `seek_rap(rd, Dir::Forward | Dir::Backward)`: the next or previous decodable RAP from where decoding last started, across epochs (trick play). `seek_oldest` and `seek_newest` (the live edge) go to the ends of the log.
-- `next(rd)` returns the track's frames in log order (`frames(rd)` is the same thing as an iterator). `clock_discont` marks clock steps, and the epoch changes where the clock stepped back. `config_changed` marks a `KEY` whose configuration differs from the previous `KEY`'s; `track_info()` gives the configuration at the last frame read.
-- **Live**: at the end of the reader's index, `next` returns `None`. After `LogReader::refresh` it continues after its last frame, skipping anything the ring reclaimed in the meantime.
+- **R9.5** A playhead returns one track's frames in decode order as `LogFrame` (track, frame type, pts/dts, `t_key`, epoch, `clock_discont`, payload) with `lead_in` and `config_changed`. It holds only a position on one track of one log; each call borrows a `LogReader`, which may be refreshed between calls.
+- **R9.6** `seek_time(rd, epoch, t)` (`None`: the latest epoch whose span covers `t`) targets the track's first frame in that epoch with `t_key ≥ t`. A video track (by its `INFO`; without one, a track with RAPs) starts decoding at the RAP at or before it in log order; if that RAP or its `KEY` is gone (ring tail), at the next decodable RAP of the epoch. Other tracks start at the frame itself. Frames before `t` are lead-in.
+- **R9.7** A `SEEK_P` start returns its GOP's `KEY` first, flagged `lead_in`, and skips the frames between them.
+- **R9.8** `seek_rap(rd, dir)` moves to the next or previous decodable RAP from where decoding last started, across epochs. `seek_oldest` and `seek_newest` go to the ends of the log.
+- **R9.9** `next(rd)` returns the track's frames in log order (`frames(rd)` is the same as an iterator). `config_changed` marks a `KEY` whose configuration differs from the previous `KEY`'s; `track_info()` is the configuration at the last frame read; `clock_discont` and epoch changes mark clock steps.
+- **R9.10** At the end of the reader's index `next` returns `None`; after `refresh` it continues after its last frame, skipping anything reclaimed meanwhile.
 
 ### Seek to time t
 
 1. Find the epoch spans covering `t`; in each, binary-search the last segment with `t_first ≤ t`.
-2. Use the summary (or a scan) to find the last RAP for the track in that epoch with `t_key ≤ t`; walk back through earlier segments of the span until one qualifies. Each step is one 4 KiB summary read, and RAPs are dense (≥ 1 per GOP, `SEEK_P` about every 1 s), so the walk is short. Header `last_rap`/`last_kf` pointers could make it O(1); they are not needed yet.
-3. For a `SEEK_P`, the decoder also needs the track's nearest preceding `KEY` (`key_for`).
-4. Decode `KEY`, then `SEEK_P`, then forward.
+2. From the summary (or a scan), take the last RAP of the track in that epoch with `t_key ≤ t`, walking back through earlier segments of the span until one qualifies (one 4 KiB summary read per step).
+3. For a `SEEK_P`, also find the track's nearest preceding `KEY` (`key_for`).
+4. Decode `KEY`, then `SEEK_P`, then forward: a few reads and at most about 1 s of decoding, whatever the GOP length.
 
-Cost: a few reads, and at most about 1 s of decoding regardless of GOP length.
+### Trick play
 
-### Reverse playback and trick play
+Fast rewind walks RAPs backwards (summary within a segment, the index across segments); smooth 1× reverse decodes forward from each RAP and presents in reverse (client-side, ~1 s buffer); scrubbing may use log 0's low-res tier. Without `SEEK_P`, RAPs are keyframes only.
 
-- **Fast rewind**: walk RAPs backwards, using the summary within a segment and the previous `seg_seq` from the index across segments.
-- **Smooth 1× reverse**: decode forward from each RAP and present the frames in reverse. This is client-side, buffering about 1 s.
-- **Scrubbing** may use log 0's low-res, short-GOP tier.
-- Without `SEEK_P` from the encoder, RAPs fall back to keyframes.
+### Scope
 
-### Concurrency with the writer
-
-Readers re-validate `seg_seq` after every read. A mismatch means the segment was reclaimed mid-read, so the reader skips to the new tail. A reader may see records up to the writer's write offset, but only `durable_upto` is guaranteed to survive power loss.
-
-### Ring tail
-
-The oldest segment may start with fragments or mid-GOP frames whose keyframe has been reclaimed. Playback starts at its first complete RAP.
-
-### Playback is the application's
-
-Playback targets browsers: Media Source Extensions, Media over QUIC, or WebRTC. Each wants something different (fMP4 segments, per-frame objects, RTP packets), and what they share is frames in decode order with timing and codec configuration. So the library stops at frames ([`Playhead`](#playhead)); containers, packetization and A/V alignment belong to the application. There is no MP4 code and no file view. `cromo export` writes raw streams (Annex B, ADTS) through the playhead, for checking recordings.
+- **R9.11** The library stops at frames: containers, packetization and A/V alignment belong to the application (MSE, MoQ, WebRTC). `cromo export` writes raw streams (Annex B, ADTS) through a playhead, for checking recordings.
 
 ## 10. Health and failure handling
 
-- **Micron CMD56** (`cromo-health`; `arg 0x110005FB`, Linux `MMC_IOC_CMD`, needs a native SD host and `CAP_SYS_RAWIO`): read the 512-byte block, check the header `"MEBU"`, then byte 8 = QLC % used and byte 9 = SLC % used.
-  - **Levels:** the more worn area decides; warn at 80%, critical at 95%, read-only at 100%.
-  - **Vendor check:** the query is sent only to cards with MID 0x09 (Micron) unless forced, since CMD56 arguments are vendor-specific. Other vendors can be added.
-  - **Where to see it:** `cromo health DEV` prints it. `cromo record` polls it at startup and hourly (`--health-secs`) and adds it to the stats lines.
-- **Write-protect or `WP_VIOLATION` error**: the volume becomes read-only. Stop recording, alert, and keep serving playback.
-- **Metrics**:
-  - flush latency
-  - write latency per chunk
-  - host WAF
-  - CRC failures during scans or reads
-  - abandoned segments
-  - `ERR` probes
-  - projected end of life
+- **R10.1** `cromo-health` reads Micron CMD56 (`arg 0x110005FB`, Linux `MMC_IOC_CMD`, native SD host, `CAP_SYS_RAWIO`): a 512-byte block with header `"MEBU"`, byte 8 = QLC % used, byte 9 = SLC % used; any other block is rejected.
+- **R10.2** The more worn area decides the level: warn at 80%, critical at 95%, read-only at 100%.
+- **R10.3** The query is sent only to cards with MID 0x09 (Micron) unless forced.
+- **R10.4** `cromo health DEV` prints it; `cromo record` polls it at start and every `--health-secs` (1 h) and adds it to its stats.
+- **R10.5** A write-protect or `WP_VIOLATION` error makes the volume read-only (R7.13) and raises an alert.
+- **R10.6** Metrics: flush latency, write latency per chunk, host WAF, CRC failures in scans or reads, abandoned segments, `ERR` probes, projected end of life.
 
 ## 11. Changes proposed to this spec
 
-Designed, not built; each is specified in its own file and moves into this spec when it is built: [proposal 001](docs/proposals/001-adaptive-playhead.md) AdaptivePlayhead, [proposal 002](docs/proposals/002-superblock-recovery.md) superblock recovery, [proposal 003](docs/proposals/003-audio-log.md) audio log and lagging commits, [proposal 004](docs/proposals/004-cromod.md) `cromod` daemon, [proposal 005](docs/proposals/005-pooled-zones.md) pooled zones, [proposal 006](docs/proposals/006-multi-card.md) multi-card volumes, [proposal 007](docs/proposals/007-cloud-mirror.md) cloud mirror, [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [`docs/proposals/`](docs/proposals/README.md).
-
-## 12. Media over QUIC
-
-Track, group and frame are MoQ's terms (§1); [proposal 008](docs/proposals/008-moq-streaming.md) maps them onto MoQ.
+Designed, not built; each moves into this spec when built: [proposal 001](docs/proposals/001-adaptive-playhead.md) AdaptivePlayhead, [proposal 002](docs/proposals/002-superblock-recovery.md) superblock recovery, [proposal 003](docs/proposals/003-audio-log.md) audio log and lagging commits, [proposal 004](docs/proposals/004-cromod.md) `cromod`, [proposal 005](docs/proposals/005-pooled-zones.md) pooled zones, [proposal 006](docs/proposals/006-multi-card.md) multi-card volumes, [proposal 007](docs/proposals/007-cloud-mirror.md) cloud mirror, [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).

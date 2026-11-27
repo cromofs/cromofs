@@ -12,3 +12,13 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.
 - **v2**: protected/event clips (copy to a separate log), encryption (designed in [proposal 009](proposals/009-encryption.md); milestone M5), pooled logs with guaranteed retention (designed in [proposal 005](proposals/005-pooled-zones.md)), FEC parity segments, kernel module.
+
+## Gaps between the original design and the code
+
+Found when the spec was rewritten as rules; the design described these, the code does not have them:
+
+- **Power-fail hook**: `power_fail()` (stop new device writes, one best-effort commit within a deadline, refuse further writes). Correctness never depended on it.
+- **`durable_upto` and waiters**: a per-log `(seg_seq, rec_idx)` durable mark with wake-ups after each commit, for publishers that need to know what is durable (`cromod`'s `SYNC`, [proposal 004](proposals/004-cromod.md), needs it).
+- **A writer thread with a bounded frame channel** between publishers and the recorder. Today the `Recorder` is single-threaded and its caller owns it; `cromod` would add the channel.
+- **A `segment_abandoned` event**: abandonments are counted (`abandoned_segments`), not emitted as events.
+

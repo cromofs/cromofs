@@ -321,6 +321,8 @@ fn run(seed: u64, steps: usize, dev_segs: u64) {
     verify(&dev, &mut models, false, &format!("seed {seed} final"));
 }
 
+// spec: I1, I2, I3, I5, I6, R6.2, R6.3, R6.4, R7.3, R7.4, R7.5, R7.6, R7.8, R7.9, R7.11, R3.13, R7.15
+
 #[test]
 fn random_workloads_survive_crashes() {
     let n = env_u64("CROMO_SEEDS", 100);
@@ -334,6 +336,7 @@ fn random_workloads_survive_crashes() {
 /// (§7.5) rather than probing (the oldest few are always probed), with ring
 /// wraps, crashes mid-overwrite and restarts. `verify` checks the
 /// directory-built index against a full probe.
+// spec: R1.3, R7.17, R7.18, R7.19, R7.20, R7.21, R7.22
 #[test]
 fn random_workloads_with_directories_survive_crashes() {
     let n = env_u64("CROMO_SEEDS", 100) / 10;
@@ -342,6 +345,8 @@ fn random_workloads_with_directories_survive_crashes() {
         run(seed, 2500, 2 + 2 * 48);
     }
 }
+
+// spec: R3.7, R7.7
 
 #[test]
 fn tracks_recovered_after_reopen() {
@@ -356,6 +361,8 @@ fn tracks_recovered_after_reopen() {
     let r = open(&dev);
     assert_eq!(r.tracks(1).get(2), Some(&Some(info(7))));
 }
+
+// spec: R7.7, R8.2
 
 #[test]
 fn clock_epochs_recovered() {
@@ -377,6 +384,8 @@ fn clock_epochs_recovered() {
     drop(r);
     assert_eq!(open(&dev).position(0).unwrap().epoch, epoch);
 }
+
+// spec: I7, R5.2
 
 #[test]
 fn host_waf_is_near_one() {
@@ -408,6 +417,8 @@ fn host_waf_is_near_one() {
     assert_eq!(dev.stats().bytes_written, s.device_bytes + 2 * 4096 + 60 * 1024, "device bytes accounted");
 }
 
+// spec: R7.13, R10.5
+
 #[test]
 fn write_protect_makes_recorder_read_only() {
     let dev = SimDev::new(22 * SEG as u64);
@@ -427,6 +438,8 @@ fn write_protect_makes_recorder_read_only() {
         Err(cromo::Error::WriteProtected)
     ));
 }
+
+// spec: R7.10, R7.12
 
 #[test]
 #[allow(clippy::single_range_in_vec_init)]
@@ -450,6 +463,8 @@ fn write_errors_abandon_segment_and_continue() {
     assert!(c.segments.iter().all(|&(i, _)| i != 1));
     assert!(!c.frames.is_empty());
 }
+
+// spec: R7.5, R7.6, R3.4
 
 #[test]
 fn stale_records_after_resume_are_not_resurrected() {

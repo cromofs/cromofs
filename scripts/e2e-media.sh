@@ -6,6 +6,7 @@
 # source and starts at the right random-access point.
 #
 # Usage: scripts/e2e-media.sh [workdir]     (needs ffmpeg with libx264/libx265)
+# spec: R9.11 (export goes through the playhead; frames and audio bit-identical)
 set -euo pipefail
 # SIP strips DYLD_* when exec'ing bash; pass a broken-Homebrew workaround as
 # E2E_DYLD_LIBRARY_PATH (e.g. an older x265 lib dir).

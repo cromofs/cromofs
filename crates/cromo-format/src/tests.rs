@@ -16,12 +16,16 @@ fn sample_sb() -> Superblock {
     }
 }
 
+// spec: R2.8
+
 #[test]
 fn superblock_roundtrip() {
     let sb = sample_sb();
     let b = sb.encode().unwrap();
     assert_eq!(Superblock::decode(&b[..]).unwrap(), sb);
 }
+
+// spec: R2.9
 
 #[test]
 fn superblock_detects_corruption() {
@@ -32,6 +36,8 @@ fn superblock_detects_corruption() {
         assert!(Superblock::decode(&c[..]).is_err(), "byte {i}");
     }
 }
+
+// spec: R2.10
 
 #[test]
 fn superblock_validation() {
@@ -45,6 +51,8 @@ fn superblock_validation() {
     sb.seg_size = 3 << 20;
     assert!(sb.encode().is_err());
 }
+
+// spec: R2.8
 
 #[test]
 fn seg_header_roundtrip() {
@@ -83,6 +91,8 @@ fn sample_rec() -> RecordHeader {
     }
 }
 
+// spec: R2.8, R2.9
+
 #[test]
 fn record_roundtrip_and_payload() {
     let mut h = sample_rec();
@@ -99,6 +109,8 @@ fn record_roundtrip_and_payload() {
     assert!(!d.verify_payload(&bad[REC_HDR_SIZE..REC_HDR_SIZE + payload.len()]));
 }
 
+// spec: R2.9
+
 #[test]
 fn record_header_corruption_detected() {
     let mut h = sample_rec();
@@ -111,6 +123,8 @@ fn record_header_corruption_detected() {
     }
 }
 
+// spec: R3.8
+
 #[test]
 fn pad_record() {
     let mut out = Vec::new();
@@ -121,6 +135,8 @@ fn pad_record() {
     assert_eq!(d.size_on_disk(), 4000);
     assert!(encode_pad(5, 3, 0, 0, 0, 60, &mut Vec::new()).is_err());
 }
+
+// spec: R3.12
 
 #[test]
 fn fragment_flags_validated() {
@@ -135,6 +151,8 @@ fn fragment_flags_validated() {
     let d = RecordHeader::decode(&out).unwrap();
     assert_eq!((d.len, d.total_len), (4, 10));
 }
+
+// spec: R3.10
 
 #[test]
 fn summary_roundtrip_and_truncation() {
@@ -158,6 +176,7 @@ fn summary_roundtrip_and_truncation() {
 }
 
 proptest! {
+    // spec: R2.9
     #[test]
     fn decoders_never_panic(data in proptest::collection::vec(any::<u8>(), 0..5000)) {
         let _ = Superblock::decode(&data);
@@ -165,6 +184,8 @@ proptest! {
         let _ = RecordHeader::decode(&data);
         let _ = Summary::decode(&data);
     }
+
+    // spec: R2.9
 
     #[test]
     fn decoders_never_panic_with_valid_magic_and_crc(mut data in proptest::collection::vec(any::<u8>(), BLOCK_SIZE), which in 0u8..4) {
@@ -179,6 +200,8 @@ proptest! {
         let _ = RecordHeader::decode(&data);
         let _ = Summary::decode(&data);
     }
+
+    // spec: R2.8
 
     #[test]
     fn record_roundtrip(
@@ -201,12 +224,16 @@ proptest! {
     }
 }
 
+// spec: R2.9
+
 #[test]
 fn dts_delta_range_enforced() {
     let mut h = sample_rec();
     h.dts = h.pts - (1i64 << 33);
     assert!(h.encode().is_err());
 }
+
+// spec: R3.7
 
 #[test]
 fn track_info_roundtrip() {
@@ -225,6 +252,8 @@ fn track_info_roundtrip() {
     assert_eq!(TrackInfo::decode(&b).unwrap(), si);
     assert!(TrackInfo::decode(&b[..b.len() - 1]).is_err());
 }
+
+// spec: R7.17
 
 #[test]
 fn dir_roundtrip_and_validation() {

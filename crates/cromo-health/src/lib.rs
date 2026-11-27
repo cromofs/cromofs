@@ -260,6 +260,8 @@ mod tests {
         b
     }
 
+    // spec: R10.1
+
     #[test]
     fn parses_the_documented_example() {
         // TN-SD-02's example from a used card: QLC 21 %, SLC 2 %.
@@ -267,6 +269,8 @@ mod tests {
         assert_eq!((h.qlc_used_pct, h.slc_used_pct, h.step_pct), (21, 2, 1));
         assert_eq!(h.level(), Level::Ok);
     }
+
+    // spec: R10.2
 
     #[test]
     fn levels_follow_the_more_worn_area() {
@@ -276,6 +280,8 @@ mod tests {
         assert_eq!(parse(&block(95, 3)).unwrap().level(), Level::Critical);
         assert_eq!(parse(&block(10, 100)).unwrap().level(), Level::ReadOnly);
     }
+
+    // spec: R10.1
 
     #[test]
     fn rejects_other_blocks() {

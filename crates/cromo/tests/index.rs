@@ -68,6 +68,8 @@ fn recorder(dev: &SimDev) -> Recorder<&SimDev> {
     Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap()
 }
 
+// spec: R1.1, R7.14, R8.3, R8.4
+
 #[test]
 fn steady_clock_many_laps() {
     let dev = setup(16);
@@ -84,6 +86,8 @@ fn steady_clock_many_laps() {
     common::check_reader(&vol, 0, &[0, 1], &[0, i64::MAX], common::FULL, "steady");
 }
 
+// spec: R3.12, R3.13, R3.14
+
 #[test]
 fn fragmented_keyframes() {
     let dev = setup(24);
@@ -96,6 +100,8 @@ fn fragmented_keyframes() {
     let vol = Volume::open(&dev).unwrap();
     common::check_reader(&vol, 0, &[0], &[], common::FULL, "fragmented");
 }
+
+// spec: R8.1, R8.2, R8.3, R8.4, R7.15
 
 #[test]
 fn clock_epochs() {
@@ -131,6 +137,8 @@ fn clock_epochs() {
     common::check_reader(&vol, 0, &[0, 1], &[t], common::FULL, "epochs");
 }
 
+// spec: R3.10, R3.11
+
 #[test]
 fn truncated_summary_falls_back_to_scan() {
     let dev = setup(8);
@@ -148,6 +156,8 @@ fn truncated_summary_falls_back_to_scan() {
     assert!(rd.index().entries.iter().any(|e| e.has_summary && !e.summary_usable));
     common::check_reader(&vol, 0, &[0], &[], common::FULL, "truncated");
 }
+
+// spec: R9.2, R7.12
 
 #[test]
 fn reclaimed_segments_read_as_holes() {
@@ -175,6 +185,8 @@ fn reclaimed_segments_read_as_holes() {
         assert!(cur.contains(&f));
     }
 }
+
+// spec: R7.16
 
 #[test]
 fn incremental_refresh_matches_build() {
@@ -234,6 +246,8 @@ impl cromo::BlockDev for Counting<'_> {
     }
 }
 
+// spec: R7.20, R7.22
+
 #[test]
 fn directories_make_cold_builds_cheap() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -274,6 +288,8 @@ fn directories_make_cold_builds_cheap() {
     common::check_reader(&vol, 0, &[0], &[], common::LIGHT, "directories");
 }
 
+// spec: R7.21
+
 #[test]
 fn directories_never_vouch_for_the_ring_tail() {
     // A crash while the writer begins overwriting the oldest segment can
@@ -311,6 +327,8 @@ fn directories_never_vouch_for_the_ring_tail() {
         assert!(!fast.entries.iter().any(|e| e.seq == victim.seq), "#{k}: torn segment indexed");
     }
 }
+
+// spec: R3.9, R2.7
 
 #[test]
 fn summaries_from_a_previous_format_are_ignored() {

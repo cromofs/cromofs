@@ -7,7 +7,7 @@ How [SPEC.md](../SPEC.md) is built and verified.
 ```
 crates/
   cromo-format   on-disk structs (zerocopy), CRC32C, encode/decode; no I/O
-  cromo          BlockDev trait, Volume, LogWriter, CommitCoordinator, mount/recovery, index, readers;
+  cromo          BlockDev trait, Volume, LogWriter, Recorder (commit), mount/recovery, index, readers;
                 `cromo::sim` (feature `sim`): SimDev, in-memory device with a crash/fault model
   cromo-media    H.264/H.265 Annex B and AAC ADTS, parsing and writing; avcC/hvcC; MPEG-TS demux; no I/O
   cromo-cli      mkfs, info, dump, synth, ls (index), ingest, export (raw streams), record, health; verify (fsck) later.
@@ -46,6 +46,8 @@ Optional fault modes:
 
 ## Test strategy
 
+Traceability: tests name the SPEC rules they check with a `// spec: R7.5, I2` comment above the test; `scripts/spec-coverage.py` (in CI) lists each rule's tests and the untested ones, and fails on a tag that names no rule.
+
 1. **Unit and round-trip tests** of every struct, plus fuzzing of the decoders (`cargo-fuzz`). Decoders must never panic on arbitrary bytes.
 2. **Property tests** (`proptest`): generate random workloads (tracks, frame sizes, ftypes, clock behavior, commit points), crash at random points with random persistence, mount, and check I1–I6. Also check I7 on clean runs.
 3. **Deterministic, seeded simulation**: long runs over many laps (small `S` and small logs), with crashes after every N writes.
@@ -57,7 +59,7 @@ Optional fault modes:
 | | Scope | Done when |
 |---|---|---|
 | M0 ✅ | Workspace, `cromo-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
-| M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
+| M1 ✅ | `LogWriter`, `Recorder` commit, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (then fMP4; now raw streams through the playhead) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
 | M3 *(removed)* | `cromo-fuse` with an fMP4 by-time view and optional audio | Done and later dropped: browser playback (MSE, MoQ, WebRTC) needs frames, not files, so playback is the application's (SPEC §9) and the library ends at `Playhead` |
 | M4 ✅ | `RawDev` on the real card, `cromo-health`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `cromo record` (bit-exact on the card through a USB reader). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. `cromo-health` works in a native slot (`cromo health`, recorder stats). Directories (SPEC §7.5) cut cold index builds by about 128×. Native slot (ARM camera SoC, write-back cache): flush p50 0.2 ms, max 6 ms; a cold open of 10.7k segments in 0.48 s instead of 17.2 s; on a physical card pull mid-recording, everything committed before the last ~1.5–2 s (commit interval plus reorder hold) survived and recording resumed on reinsert. That test found stale summaries after a reformat, now bound to their header CRC (SPEC §3.3) |

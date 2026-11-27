@@ -16,6 +16,8 @@ fn small_dev() -> SimDev {
     SimDev::new(64 * SEG as u64)
 }
 
+// spec: R2.1, R2.2
+
 #[test]
 fn mkfs_then_open() {
     let d = small_dev();
@@ -27,6 +29,8 @@ fn mkfs_then_open() {
     assert_eq!(v.sb_source(), SbSource::Primary);
 }
 
+// spec: R2.2
+
 #[test]
 fn backup_superblock_used_when_primary_corrupt() {
     let d = small_dev();
@@ -36,6 +40,8 @@ fn backup_superblock_used_when_primary_corrupt() {
     assert_eq!(v.superblock(), &sb);
     assert_eq!(v.sb_source(), SbSource::Backup);
 }
+
+// spec: R2.2, R2.6
 
 #[test]
 fn mkfs_is_durable_and_unformatted_fails() {
@@ -79,6 +85,8 @@ fn rec(seq: u64, idx: u32, prev_len: u32, prev_crc: u32) -> RecordHeader {
     }
 }
 
+// spec: R7.2, R2.7
+
 #[test]
 fn probe_classifies_segments() {
     let d = small_dev();
@@ -115,6 +123,8 @@ fn build_segment(seq: u64, n: u32, payload: usize) -> (Vec<u8>, Vec<u32>, u32) {
     (buf, offs, crc)
 }
 
+// spec: R7.5
+
 #[test]
 fn scan_accepts_valid_prefix() {
     let (body, offs, _) = build_segment(5, 10, 300);
@@ -137,6 +147,8 @@ fn scan_accepts_valid_prefix() {
     assert_eq!(s.end, offs[4]);
 }
 
+// spec: R7.5, R3.4
+
 #[test]
 fn scan_stops_at_stale_records_from_previous_lap() {
     // Previous lap filled the segment with seq 3; current lap (seq 9) wrote 2 records.
@@ -150,6 +162,8 @@ fn scan_stops_at_stale_records_from_previous_lap() {
     assert_eq!(s.end as usize, new.len());
     assert_eq!(offs.len(), 2);
 }
+
+// spec: R3.8, R7.5
 
 #[test]
 fn scan_full_segment_with_pad() {
@@ -165,6 +179,8 @@ fn scan_full_segment_with_pad() {
     assert_eq!(s.records[0].offset, DATA_OFF);
 }
 
+// spec: R2.6
+
 #[test]
 fn mkfs_wipes_foreign_signatures() {
     // 0xFF everywhere, plus a tail past the last whole segment (backup GPT area).
@@ -178,6 +194,8 @@ fn mkfs_wipes_foreign_signatures() {
     assert_eq!(img[SEG as usize], 0xFF);
     assert!(Volume::open(&d).is_ok());
 }
+
+// spec: R7.5
 
 #[test]
 fn scan_rejects_stale_record_with_matching_size() {

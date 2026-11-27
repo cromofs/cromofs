@@ -101,6 +101,8 @@ fn played<'v, D: cromo::BlockDev>(ph: &mut Playhead<'v, D>, rd: &LogReader<'v, D
     ph.frames(rd).map(|p| (p.frame.pos(), p.lead_in)).collect()
 }
 
+// spec: R9.6, R9.7, R9.9
+
 #[test]
 fn seek_time_starts_at_the_right_frame_and_plays_in_order() {
     let dev = setup(64);
@@ -146,6 +148,8 @@ fn seek_time_starts_at_the_right_frame_and_plays_in_order() {
     assert!(!v.seek_time(&rd, Some(span.epoch + 1), span.t_start));
 }
 
+// spec: R9.8
+
 #[test]
 fn seek_rap_steps_through_raps_both_ways() {
     let dev = setup(32);
@@ -184,6 +188,8 @@ fn seek_rap_steps_through_raps_both_ways() {
     assert_eq!(a.frames(&rd).count(), 1);
     assert!(!a.seek_rap(&rd, Dir::Backward));
 }
+
+// spec: R9.5, R9.10
 
 #[test]
 fn follows_a_live_recording_across_refreshes_and_laps() {
@@ -235,6 +241,8 @@ fn follows_a_live_recording_across_refreshes_and_laps() {
     }
 }
 
+// spec: R9.6
+
 #[test]
 fn ring_tail_starts_at_a_decodable_rap() {
     let dev = setup(12);
@@ -259,6 +267,8 @@ fn ring_tail_starts_at_a_decodable_rap() {
         assert_eq!(first.ftype, FType::Key);
     }
 }
+
+// spec: R9.9, R8.1
 
 #[test]
 fn config_changes_and_clock_epochs() {
