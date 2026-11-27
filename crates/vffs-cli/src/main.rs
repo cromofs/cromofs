@@ -1,8 +1,10 @@
-//! `vffs` command-line tool: mkfs, info, dump, synth, ingest, export, ls.
+//! `vffs` command-line tool: mkfs, info, dump, synth, ingest, export, ls, record, health.
 
 mod media;
 mod record;
+mod timefmt;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,7 +43,7 @@ enum Cmd {
         #[arg(long)]
         discard: bool,
         /// Required to format a device node or overwrite an existing volume.
-        #[arg(long)]
+        #[arg(short, long)]
         force: bool,
         /// Show the layout without writing anything.
         #[arg(long)]
@@ -101,7 +103,9 @@ enum Cmd {
         #[arg(long, default_value_t = 1000)]
         commit_ms: u64,
     },
-    /// Export a time range as a fragmented MP4 (read-only).
+    /// Export a time range as raw streams (read-only): video as Annex B
+    /// (.h264/.h265), audio as AAC in ADTS (.aac). For checking recordings;
+    /// players get frames from the library (`vffs::Playhead`).
     Export {
         target: PathBuf,
         #[arg(long, default_value_t = 1)]
@@ -119,12 +123,14 @@ enum Cmd {
         #[arg(long)]
         epoch: Option<u32>,
         /// Audio source as LOG:STREAM (default: auto-detect AAC).
-        #[arg(long, value_parser = parse_log_stream, conflicts_with = "no_audio")]
+        #[arg(long, value_parser = parse_log_stream, requires = "audio_out")]
         audio: Option<(u16, u8)>,
-        #[arg(long)]
-        no_audio: bool,
+        /// Video output (Annex B).
         #[arg(short, long)]
         out: PathBuf,
+        /// Also write the audio over the same time range (ADTS).
+        #[arg(long)]
+        audio_out: Option<PathBuf>,
     },
     /// List logs: streams, clock epochs and their time ranges (builds the index).
     Ls { target: PathBuf },
@@ -141,23 +147,6 @@ enum Cmd {
         /// Send the query even if the card isn't Micron's.
         #[arg(long)]
         force: bool,
-    },
-    /// Mount the by-time tree read-only with FUSE (build with --features fuse).
-    #[cfg(feature = "fuse")]
-    Mount {
-        target: PathBuf,
-        mountpoint: PathBuf,
-        /// Check for newly recorded data at most every N seconds (0: never).
-        #[arg(long, default_value_t = 5)]
-        refresh_secs: u64,
-        /// Let other users read the mount (needs user_allow_other in /etc/fuse.conf).
-        #[arg(long)]
-        allow_other: bool,
-        /// Extra FUSE mount option, repeatable (e.g. -o backend=fskit for macFUSE without its kext).
-        #[arg(short = 'o', value_name = "OPTION")]
-        options: Vec<String>,
-        #[command(flatten)]
-        view: ViewOpts,
     },
     /// Record a live MPEG-TS feed (stdin or --input): the minimal recorder daemon.
     ///
@@ -192,21 +181,6 @@ enum Cmd {
         #[arg(long, default_value_t = 3600)]
         health_secs: u64,
     },
-    /// Browse the by-time tree that `mount` serves, without FUSE: list a
-    /// directory, or write a file with -o.
-    /// Paths look like /main/2026-11-10/12/12-00-00.mp4.
-    View {
-        target: PathBuf,
-        #[arg(default_value = "/")]
-        path: String,
-        /// Show sizes (lays out every listed file).
-        #[arg(short, long)]
-        long: bool,
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        #[command(flatten)]
-        view: ViewOpts,
-    },
     /// Inspect segments of a log (read-only).
     Dump {
         target: PathBuf,
@@ -229,7 +203,7 @@ fn main() -> Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    match Cli::parse().cmd {
+    match Cli::parse_from(multicall_args(std::env::args_os())).cmd {
         Cmd::Mkfs { target, size, seg_size, pad, logs, discard, force, dry_run } => {
             cmd_mkfs(&target, size, seg_size, pad, logs, discard, force, dry_run)
         }
@@ -237,9 +211,8 @@ fn main() -> Result<()> {
         Cmd::Synth { target, log, seconds, bitrate, fps, gop } => cmd_synth(&target, log, seconds, bitrate, fps, gop),
         Cmd::Dump { target, log, seg, limit } => cmd_dump(&target, log, seg, limit),
         Cmd::Ingest { target, video, codec, fps, log, stream, audio, audio_log, audio_stream, start, commit_ms } => {
-            let start_ns = start
-                .map(|s| vffs_view::timefmt::parse_abs(&s).with_context(|| format!("bad --start '{s}'")))
-                .transpose()?;
+            let start_ns =
+                start.map(|s| timefmt::parse_abs(&s).with_context(|| format!("bad --start '{s}'"))).transpose()?;
             media::ingest(media::IngestArgs {
                 target: &target,
                 video: &video,
@@ -254,7 +227,7 @@ fn main() -> Result<()> {
                 commit_ms,
             })
         }
-        Cmd::Export { target, log, stream, at, duration, epoch, audio, no_audio, out } => {
+        Cmd::Export { target, log, stream, at, duration, epoch, audio, out, audio_out } => {
             media::export(media::ExportArgs {
                 target: &target,
                 log,
@@ -262,26 +235,13 @@ fn main() -> Result<()> {
                 at: &at,
                 duration_ns: (duration * 1e9) as i64,
                 epoch,
-                audio: if no_audio { Some(None) } else { audio.map(Some) },
+                audio,
                 out: &out,
+                audio_out: audio_out.as_deref(),
             })
         }
         Cmd::Ls { target } => media::ls(&target),
         Cmd::Health { device, json, dump, force } => cmd_health(&device, json, dump, force),
-        #[cfg(feature = "fuse")]
-        Cmd::Mount { target, mountpoint, refresh_secs, allow_other, options, view } => {
-            let dev = FileDev::open(&target, false).with_context(|| format!("opening {}", target.display()))?;
-            // The mount serves until unmounted; the volume lives as long as the process.
-            let vol: &'static Volume<FileDev> = Box::leak(Box::new(Volume::open(dev)?));
-            let opts = vffs_fuse::MountOpts {
-                refresh: std::time::Duration::from_secs(refresh_secs),
-                allow_other,
-                extra: options.iter().flat_map(|o| o.split(',')).map(str::to_string).collect(),
-            };
-            println!("serving {} at {} (unmount to stop)", target.display(), mountpoint.display());
-            vffs_fuse::mount(vffs_view::View::new(vol, view.config()), &mountpoint, opts)
-                .with_context(|| format!("mounting at {}", mountpoint.display()))
-        }
         Cmd::Record {
             target,
             input,
@@ -307,38 +267,22 @@ fn main() -> Result<()> {
                 health_secs,
             })
         }
-        Cmd::View { target, path, long, out, view } => {
-            media::view(media::ViewArgs { target: &target, path: &path, long, out: out.as_deref(), cfg: view.config() })
-        }
     }
 }
 
-/// Options shared by `view` and `mount`.
-#[derive(clap::Args, Debug)]
-pub(crate) struct ViewOpts {
-    /// Seconds of recording per file.
-    #[arg(long, default_value_t = 60)]
-    file_secs: u32,
-    /// Audio source as LOG:STREAM (default: auto-detect AAC).
-    #[arg(long, value_parser = parse_log_stream, conflicts_with = "no_audio")]
-    audio: Option<(u16, u8)>,
-    #[arg(long)]
-    no_audio: bool,
-}
-
-impl ViewOpts {
-    pub(crate) fn config(&self) -> vffs_view::ViewConfig {
-        use vffs_view::AudioSel;
-        vffs_view::ViewConfig {
-            file_secs: self.file_secs.max(1),
-            audio: match (self.no_audio, self.audio) {
-                (true, _) => AudioSel::Off,
-                (_, Some((l, s))) => AudioSel::Fixed(l, s),
-                _ => AudioSel::Auto,
-            },
-            ..Default::default()
-        }
+/// Multi-call binary: run as `mkfs.<type>` (a link to this binary), act as
+/// the `mkfs` subcommand. Linux `mkfs -t <type> …` runs `mkfs.<type> …`.
+fn multicall_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = args.into_iter().collect();
+    let as_mkfs = args
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("mkfs."));
+    if as_mkfs {
+        args.insert(1, "mkfs".into());
     }
+    args
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -682,4 +626,34 @@ fn cmd_health(dev: &Path, json: bool, dump: bool, force: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn mkfs_link_runs_mkfs() {
+        let a = multicall_args(args(&["/usr/local/sbin/mkfs.cromofs", "-f", "/dev/mmcblk0"]));
+        assert_eq!(a, args(&["/usr/local/sbin/mkfs.cromofs", "mkfs", "-f", "/dev/mmcblk0"]));
+        match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Mkfs { target, force, .. } => {
+                assert_eq!(target, Path::new("/dev/mmcblk0"));
+                assert!(force);
+            }
+            _ => panic!("not mkfs"),
+        }
+    }
+
+    #[test]
+    fn plain_binary_is_unchanged() {
+        for argv0 in ["vffs", "/usr/bin/cromo", "./target/release/vffs", "mkfs"] {
+            let a = args(&[argv0, "info", "x.img"]);
+            assert_eq!(multicall_args(a.clone()), a);
+        }
+    }
 }

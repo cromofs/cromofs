@@ -1,5 +1,5 @@
-//! H.264 / H.265 Annex B parsing: NAL splitting, access-unit grouping,
-//! SPS parsing (dimensions, profile) and `avcC` / `hvcC` records.
+//! H.264 / H.265 Annex B: NAL splitting, access-unit grouping, SPS parsing
+//! (dimensions, profile), `avcC` / `hvcC` records, and back to Annex B.
 //!
 //! VFFS stores video samples as in MP4: NAL units with 4-byte big-endian
 //! length prefixes, parameter sets out of band in the stream's extradata
@@ -429,6 +429,50 @@ impl ParamSets {
     }
 }
 
+/// Parameter sets in a decoder configuration record (`avcC` / `hvcC`), in
+/// record order.
+pub fn config_nals(codec: Codec, record: &[u8]) -> Result<Vec<&[u8]>> {
+    let short = Error::Truncated("config record");
+    let byte = |i: usize| record.get(i).copied().ok_or(short.clone());
+    let mut out = Vec::new();
+    // `n` length-prefixed NAL units at `*i`.
+    let mut take = |i: &mut usize, n: usize| -> Result<()> {
+        for _ in 0..n {
+            let len = u16::from_be_bytes([byte(*i)?, byte(*i + 1)?]) as usize;
+            out.push(record.get(*i + 2..*i + 2 + len).ok_or(short.clone())?);
+            *i += 2 + len;
+        }
+        Ok(())
+    };
+    let mut i;
+    match codec {
+        Codec::H264 => {
+            i = 6;
+            take(&mut i, (byte(5)? & 0x1F) as usize)?;
+            let n = byte(i)? as usize;
+            i += 1;
+            take(&mut i, n)?;
+        }
+        Codec::H265 => {
+            i = 23;
+            for _ in 0..byte(22)? {
+                let n = u16::from_be_bytes([byte(i + 1)?, byte(i + 2)?]) as usize;
+                i += 3;
+                take(&mut i, n)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Append `nals` to `out` as Annex B (4-byte start codes).
+pub fn write_annexb<'a>(out: &mut Vec<u8>, nals: impl IntoIterator<Item = &'a [u8]>) {
+    for nal in nals {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+}
+
 /// Build the decoder configuration record (`avcC` or `hvcC` box payload)
 /// and return it with the picture dimensions.
 pub fn decoder_config(codec: Codec, ps: &ParamSets) -> Result<(Vec<u8>, SpsInfo)> {
@@ -508,6 +552,25 @@ mod tests {
         let d = [0b1010_0110, 0b0100_0000];
         let mut b = Bits::new(&d);
         assert_eq!((b.ue().unwrap(), b.ue().unwrap(), b.ue().unwrap(), b.ue().unwrap()), (0, 1, 2, 3));
+    }
+
+    #[test]
+    fn config_records_back_to_nals() {
+        let (sps, pps) = ([0x67u8, 0x42, 0, 0x1E], [0x68u8, 0xCE]);
+        let avcc = [&[1, 0x42, 0, 0x1E, 0xFF, 0xE1, 0, 4][..], &sps, &[1, 0, 2], &pps].concat();
+        assert_eq!(config_nals(Codec::H264, &avcc).unwrap(), vec![&sps[..], &pps[..]]);
+        let vps = [0x40u8, 1, 7];
+        let mut hvcc = vec![1; 22];
+        hvcc.extend_from_slice(&[3]);
+        for nal in [&vps[..], &sps[..], &pps[..]] {
+            hvcc.extend_from_slice(&[0x20, 0, 1, 0, nal.len() as u8]);
+            hvcc.extend_from_slice(nal);
+        }
+        assert_eq!(config_nals(Codec::H265, &hvcc).unwrap(), vec![&vps[..], &sps[..], &pps[..]]);
+        assert!(config_nals(Codec::H264, &avcc[..10]).is_err());
+        let mut out = Vec::new();
+        write_annexb(&mut out, [&sps[..], &pps[..]]);
+        assert_eq!(split_annexb(&out), vec![&sps[..], &pps[..]]);
     }
 
     #[test]

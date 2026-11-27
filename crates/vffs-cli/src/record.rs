@@ -27,13 +27,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::timefmt;
 use anyhow::{Context, Result, bail};
 use vffs::format::{FType, StreamInfo, StreamKind};
 use vffs::{BlockDev, FileDev, Frame, Recorder, Volume, WriterConfig};
 use vffs_media::adts::{self, AdtsConfig};
 use vffs_media::h26x::{self, Codec, ParamSets};
 use vffs_media::ts::{Demuxer, EsKind, Pes};
-use vffs_view::timefmt;
 
 const NS: i64 = 1_000_000_000;
 const TB90: i64 = 90_000;

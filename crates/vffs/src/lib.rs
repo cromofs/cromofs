@@ -3,6 +3,8 @@
 
 pub mod dev;
 pub mod index;
+pub mod logs;
+pub mod playhead;
 pub mod reader;
 pub mod recover;
 #[cfg(any(test, feature = "sim"))]
@@ -12,6 +14,8 @@ pub mod writer;
 
 pub use dev::{BlockDev, FileDev};
 pub use index::{Dir, EpochSpan, LogIndex, LogReader, Rap, RapIter, SegEntry, TimeRange};
+pub use logs::Logs;
+pub use playhead::{PlayedFrame, Playhead};
 pub use reader::{FrameIter, LogContents, LogFrame, Pos, SegCache, live_segments, read_log};
 pub use recover::{Head, find_head};
 pub use vffs_format as format;

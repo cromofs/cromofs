@@ -24,14 +24,6 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
-/// UTC calendar fields of a time: (year, month, day, hour, minute, second).
-pub fn civil(t_ns: i64) -> (i64, i64, i64, i64, i64, i64) {
-    let secs = t_ns.div_euclid(NS);
-    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
-    let s = secs.rem_euclid(86_400);
-    (y, mo, d, s / 3600, s / 60 % 60, s % 60)
-}
-
 /// `2026-11-10T12:34:56.789Z`
 pub fn format(t_ns: i64) -> String {
     if t_ns == i64::MIN {

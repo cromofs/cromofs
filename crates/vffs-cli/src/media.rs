@@ -1,13 +1,14 @@
 //! `ingest`, `export` and `ls`: real media in and out of a volume.
 
+use std::io::Write;
 use std::path::Path;
 
+use crate::timefmt;
 use anyhow::{Context, Result, bail};
 use vffs::format::{FType, StreamInfo, StreamKind};
-use vffs::{EpochSpan, FileDev, Frame, LogReader, Recorder, Volume, WriterConfig};
+use vffs::{EpochSpan, FileDev, Frame, LogReader, Logs, Playhead, Recorder, Volume, WriterConfig};
 use vffs_media::adts;
 use vffs_media::h26x::{self, Codec, ParamSets};
-use vffs_view::{Clip, ClipSpec, Logs, Node, View, ViewConfig, timefmt};
 
 const NS: i64 = 1_000_000_000;
 const VIDEO_TB: u32 = 90_000;
@@ -221,9 +222,10 @@ pub struct ExportArgs<'a> {
     pub at: &'a str,
     pub duration_ns: i64,
     pub epoch: Option<u32>,
-    /// `None` = auto-detect, `Some(None)` = no audio.
-    pub audio: Option<Option<(u16, u8)>>,
+    /// Audio source (default: auto-detect); used with `audio_out`.
+    pub audio: Option<(u16, u8)>,
     pub out: &'a Path,
+    pub audio_out: Option<&'a Path>,
 }
 
 /// Resolve `--at`: absolute (RFC 3339 / Unix seconds) or relative to the
@@ -273,86 +275,84 @@ pub fn export(a: ExportArgs) -> Result<()> {
     let logs = Logs::new(&vol, 8);
     let rd = logs.get(a.log)?;
     let (span, t) = resolve_time(&rd.index().spans, a.at, a.epoch, a.duration_ns)?;
-    let audio = match a.audio {
-        Some(x) => x,
-        None => logs.find_audio(a.log)?,
-    };
-    let spec = ClipSpec { log: a.log, stream: a.stream, epoch: span.epoch, t_from: t, t_to: t + a.duration_ns, audio };
-    let clip = Clip::build(&logs, &spec)?;
-    let out = std::fs::File::create(a.out).with_context(|| format!("creating {}", a.out.display()))?;
-    clip.write_to(&logs, std::io::BufWriter::new(out)).with_context(|| format!("writing {}", a.out.display()))?;
-    let i = &clip.info;
-    for w in &i.warnings {
-        eprintln!("warning: {w}");
+    let end = t + a.duration_ns;
+    let mut ph = Playhead::new(a.stream);
+    if !ph.seek_time(rd, Some(span.epoch), t) {
+        bail!("no decodable video of stream {} at {}", a.stream, timefmt::format(t));
     }
-    if a.audio.is_some_and(|x| x.is_some()) && i.audio_frames == 0 {
-        eprintln!("warning: no AAC audio found for that time");
-    }
-    println!(
-        "wrote {}: {} video frames ({:.2} s from {}, epoch {}), {} audio frames, {} fragments",
-        a.out.display(),
-        i.video_frames,
-        (i.t_last - i.t_start) as f64 / NS as f64,
-        timefmt::format(i.t_start),
-        i.epoch,
-        i.audio_frames,
-        i.fragments
-    );
-    if i.audio_dropped > 0 {
-        println!("  {} audio frames dropped to stay in sync", i.audio_dropped);
-    }
-    if i.t_start < t {
-        println!(
-            "  starts {:.2} s before the requested time, at the preceding random-access point",
-            (t - i.t_start) as f64 / NS as f64
-        );
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// view: the by-time tree without FUSE
-// ---------------------------------------------------------------------------
-
-pub struct ViewArgs<'a> {
-    pub target: &'a Path,
-    pub path: &'a str,
-    pub long: bool,
-    pub out: Option<&'a Path>,
-    pub cfg: ViewConfig,
-}
-
-pub fn view(a: ViewArgs) -> Result<()> {
-    let dev = FileDev::open(a.target, false).with_context(|| format!("opening {}", a.target.display()))?;
-    let vol = Volume::open(dev)?;
-    let v = View::new(&vol, a.cfg);
-    let node = v.resolve(a.path)?.with_context(|| format!("no such path: {}", a.path))?;
-    if let Node::File(k) = node {
-        let clip = v.clip(k)?;
-        let out = a.out.context("a file: pass -o OUT to write it")?;
-        let f = std::fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
-        clip.write_to(v.logs(), std::io::BufWriter::new(f))?;
-        let i = &clip.info;
-        println!(
-            "wrote {}: {} bytes, {} video frames from {}, {} audio frames",
-            out.display(),
-            clip.size(),
-            i.video_frames,
-            timefmt::format(i.t_start),
-            i.audio_frames
-        );
-        return Ok(());
-    }
-    for (name, n) in v.list(node)? {
-        if a.long {
-            match v.attr(n) {
-                Ok(at) if at.dir => println!("{:>12}  {name}/", "-"),
-                Ok(at) => println!("{:>12}  {name}", at.size),
-                Err(e) => println!("{:>12}  {name}  ({e})", "?"),
-            }
-        } else {
-            println!("{name}{}", if matches!(n, Node::File(_)) { "" } else { "/" });
+    let mut w = create(a.out)?;
+    let mut buf = Vec::new();
+    let (mut frames, mut t_start, mut t_last) = (0u64, None, t);
+    while let Some(p) = ph.next(rd) {
+        let f = &p.frame;
+        if f.epoch != span.epoch || (!p.lead_in && f.t_key >= end) {
+            break;
+        }
+        let si = ph.stream_info().context("video stream has no INFO record")?;
+        let codec = Codec::from_fourcc(&si.codec)
+            .with_context(|| format!("unsupported video codec {}", String::from_utf8_lossy(&si.codec)))?;
+        buf.clear();
+        if f.ftype == FType::Key {
+            h26x::write_annexb(&mut buf, h26x::config_nals(codec, &si.extradata).context("bad decoder config")?);
+        }
+        h26x::write_annexb(&mut buf, h26x::sample_nals(&f.data));
+        w.write_all(&buf)?;
+        frames += 1;
+        if !p.lead_in {
+            t_start.get_or_insert(f.t_key);
+            t_last = f.t_key;
         }
     }
+    w.flush()?;
+    let t_start = t_start.unwrap_or(t);
+    println!(
+        "wrote {}: {} video frames ({:.2} s from {}, epoch {})",
+        a.out.display(),
+        frames,
+        (t_last - t_start) as f64 / NS as f64,
+        timefmt::format(t_start),
+        span.epoch
+    );
+    if t_start < t {
+        println!(
+            "  starts {:.2} s before the requested time, at the preceding random-access point",
+            (t - t_start) as f64 / NS as f64
+        );
+    }
+    let Some(audio_out) = a.audio_out else { return Ok(()) };
+    let (alog, astream) = match a.audio {
+        Some(x) => x,
+        None => logs.find_audio(a.log)?.context("no audio stream found (pass --audio LOG:STREAM)")?,
+    };
+    // Audio from the video's first displayed frame. Epochs are per log, so
+    // another log's audio is taken from its latest epoch covering that time.
+    let ard = logs.get(alog)?;
+    let mut ah = Playhead::new(astream);
+    let mut w = create(audio_out)?;
+    let mut n = 0u64;
+    if ah.seek_time(ard, (alog == a.log).then_some(span.epoch), t_start) {
+        let mut epoch = None;
+        while let Some(p) = ah.next(ard) {
+            let f = &p.frame;
+            if *epoch.get_or_insert(f.epoch) != f.epoch || f.t_key >= end {
+                break;
+            }
+            let si = ah.stream_info().context("audio stream has no INFO record")?;
+            if &si.codec != b"mp4a" {
+                bail!("unsupported audio codec {}", String::from_utf8_lossy(&si.codec));
+            }
+            let cfg = adts::AdtsConfig::from_asc(&si.extradata).context("bad AudioSpecificConfig")?;
+            w.write_all(&cfg.header(f.data.len()))?;
+            w.write_all(&f.data)?;
+            n += 1;
+        }
+    }
+    w.flush()?;
+    println!("wrote {}: {} audio frames (log {}, stream {})", audio_out.display(), n, alog, astream);
     Ok(())
+}
+
+fn create(p: &Path) -> Result<std::io::BufWriter<std::fs::File>> {
+    let f = std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?;
+    Ok(std::io::BufWriter::new(f))
 }

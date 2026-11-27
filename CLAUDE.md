@@ -8,7 +8,7 @@ VFFS is intended for continuous video recording (CVR) workloads, where video is 
 
 Design decisions and on-disk format: see `DESIGN.md`. Keep it updated when design changes.
 
-Implementation: Rust workspace (`crates/`), C API via cbindgen. Target: Linux on ARM camera SoCs, but keep it portable — intended as an open-source community project. macOS is a dev platform (image files, raw `/dev/rdiskN`). Crash-consistency is validated with `SimDev` (simulated device with crash/torn-write injection) and property tests; see DESIGN.md §11.
+Implementation: Rust workspace (`crates/`). Target: Linux on ARM camera SoCs, but keep it portable — intended as an open-source community project. macOS is a dev platform (image files, raw `/dev/rdiskN`). Crash-consistency is validated with `SimDev` (simulated device with crash/torn-write injection) and property tests; see DESIGN.md §11.
 
 ## Features / Goals
 
@@ -25,7 +25,7 @@ Implementation: Rust workspace (`crates/`), C API via cbindgen. Target: Linux on
 + Variable GOP sizes: ~4 s typical, 8 s or more on static scenes; no fixed GOP assumed anywhere in the format
 + Reverse playback / trick play: index "fast-seek" P-frames (P-frames referencing only the GOP keyframe / long-term reference) as random-access points, so long GOPs remain seekable at ~1 s granularity
 + Audio support: audio is recorded only once, even when video is recorded at multiple resolutions (no duplicate audio per video tier)
-+ Playback via fMP4 files synthesized on the fly (e.g. read-only FUSE view); audio is optionally/selectively muxed into the fMP4 when available
++ Playback in the browser (MSE, Media over QUIC, WebRTC): the library returns frames in decode order by time (`vffs::Playhead`); containers, packetization and A/V muxing belong to the application, not VFFS
 
 ## Later Features / Stretch Goals
 

@@ -1,44 +1,13 @@
-//! Playback views of a VFFS volume (DESIGN §9).
-//!
-//! - [`Clip`]: a fragmented MP4 for one time range of a video stream, with
-//!   optional audio from any log. Building a clip reads the range once to
-//!   lay it out; afterwards any byte range is synthesized on demand from the
-//!   log ([`Clip::read_at`]), so serving a file costs a small segment cache,
-//!   not the file's size in memory.
-//! - [`View`]: a by-time file tree of clips, `/<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4`,
-//!   for a FUSE mount or tools.
+//! Per-log readers sharing one segment cache.
 
-pub mod clip;
-pub mod timefmt;
-pub mod tree;
+use std::sync::{Arc, OnceLock};
 
-use std::sync::Arc;
-use std::sync::OnceLock;
+use vffs_format::StreamKind;
 
-use vffs::format::StreamKind;
-use vffs::{BlockDev, LogReader, SegCache, Volume};
-
-pub use clip::{Clip, ClipInfo, ClipSpec};
-pub use tree::{Attr, AudioSel, FileKey, Node, View, ViewConfig};
-
-pub const NS: i64 = 1_000_000_000;
-
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Vffs(#[from] vffs::Error),
-    #[error("no log {0}")]
-    NoLog(u16),
-    #[error("{0}")]
-    NotFound(String),
-    #[error("{0}")]
-    Unsupported(String),
-    /// Data a clip refers to was reclaimed or became unreadable.
-    #[error("recording no longer available (overwritten or unreadable)")]
-    Gone,
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
+use crate::dev::BlockDev;
+use crate::index::LogReader;
+use crate::reader::SegCache;
+use crate::volume::{Error, Result, Volume};
 
 /// Per-log readers sharing one segment cache. Each log's index is built on
 /// first use: a full build probes every segment header (seconds on a large card).
@@ -63,7 +32,7 @@ impl<'a, D: BlockDev> Logs<'a, D> {
     }
 
     pub fn get(&self, log: u16) -> Result<&LogReader<'a, D>> {
-        let cell = self.cells.get(log as usize).ok_or(Error::NoLog(log))?;
+        let cell = self.cells.get(log as usize).ok_or_else(|| Error::InvalidArgument(format!("no log {log}")))?;
         if cell.get().is_none() {
             let mut rd = LogReader::open(self.vol, log)?;
             rd.set_cache(Some(self.cache.clone()));

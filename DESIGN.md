@@ -4,21 +4,27 @@ Status: **implementation spec, v1**. Goals live in `CLAUDE.md`; this file record
 
 ## 0. Decisions summary
 
-| Topic | Decision |
-|---|---|
-| Language | Rust workspace; C API via `cbindgen`; a C99 port of the library behind the same API (`c/`) |
-| Target | Linux on ARM (aarch64/armv7) camera SoCs; portable, open-source. macOS supported for development (file images, raw `/dev/rdiskN`) |
-| Model | N circular logs on a raw block device. No GC, no mutable metadata |
-| Segment size `S` | Format-time parameter, power of two, = AU. Default 4 MiB; `mkfs` reads `preferred_erase_size` on Linux |
-| Pad unit `P` | 4 KiB |
-| Commit interval `T` | 1 s, plus an early commit after each `KEY` |
-| Write chunk | 256 KiB (tunable) |
-| Records spanning segments | **Fragmented** so every segment is written completely (§3.4) |
-| Head finding | On-disk binary search on `seg_seq ≥ s0`, plus a short forward verification scan (§7) |
-| Time lookup | **In-RAM segment index** built in the background after mount. It handles clock steps via epochs (§8) |
-| Bad segments | Abandon, best-effort discard, continue. `seg_seq` is not tied to position (§7.3) |
-| Power-fail signal | Optional hook: stop issuing new writes, attempt one flush. Correctness never depends on it |
-| Out of scope for v1 | Protected clips, encryption, FEC, kernel module, cache-disable via CMD49 |
+| Topic                     | Decision                                                                                                                                                                    |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Language                  | Rust workspace                                                                                  |
+| Target                    | Linux on ARM (aarch64/armv7) camera SoCs; portable, open-source. macOS supported for development (file images, raw `/dev/rdiskN`)                                           |
+| Model                     | N circular logs on a raw block device. No GC, no mutable metadata                                                                                                           |
+| Segment size `S`          | Format-time parameter, power of two, = AU. Default 4 MiB; `mkfs` reads `preferred_erase_size` on Linux                                                                      |
+| Pad unit `P`              | 4 KiB                                                                                                                                                                       |
+| Commit interval `T`       | 1 s, plus an early commit after each `KEY`                                                                                                                                  |
+| Write chunk               | 256 KiB (tunable)                                                                                                                                                           |
+| Records spanning segments | **Fragmented** so every segment is written completely (§3.4)                                                                                                                |
+| Head finding              | On-disk binary search on `seg_seq ≥ s0`, plus a short forward verification scan (§7)                                                                                        |
+| Time lookup               | **In-RAM segment index** built in the background after mount. It handles clock steps via epochs (§8)                                                                        |
+| Superblocks               | Two immutable copies (first and last segment), written only by `mkfs`. Every segment header embeds a copy so both can be rebuilt (§7.6, proposed)                          |
+| Bad segments              | Abandon, best-effort discard, continue. `seg_seq` is not tied to position (§7.3)                                                                                            |
+| Power-fail signal         | Optional hook: stop issuing new writes, attempt one flush. Correctness never depends on it                                                                                  |
+| Encryption *(v2)*         | AES-128-GCM per frame, a random key at least per segment, wrapped to viewers' public keys (HPKE P-256). The camera can't decrypt; viewers do. No full-disk encryption (§13) |
+| License                   | MIT. It is GPL-compatible, so a future kernel port can include the code                                                                                                    |
+| Ingest                    | `cromod`: one daemon and socket per volume, one message per frame, per-track access control (§5). No TS                                                                   |
+| Multi-card                | Separate cards are separate volumes; strapped cards form one volume over pooled zones (§15, proposed)                                                                     |
+| Cloud mirror              | Closed segments uploaded verbatim as objects by a separate read-only uploader, by priority as bandwidth permits; playback from card, bucket or both (§16, proposed)          |
+| Out of scope for v1       | Protected clips, encryption (§13), pooled logs with guaranteed retention (§14), FEC, kernel module, cache-disable via CMD49                                                 |
 
 ## 1. Model
 
@@ -50,9 +56,10 @@ These are what the tests (§11) must check.
 
 - **Superblocks** SB0 and SB1 are identical copies, written **only by `mkfs`**, and occupy one segment each so everything stays aligned. Mount uses the first one that validates.
 - Each **log** is a contiguous range of segments with its own ring. A log is the unit of retention.
-- **Default configuration**:
-  - **log 0**: low-res video + **audio**, the longest retention
-  - **log 1**: main video
+- **Default configuration** *(audio log: designed, not implemented; today audio is stream 1 of log 0)*:
+  - **log 0** `sub`: low-res video, the longest video retention
+  - **log 1** `main`: main video
+  - **log 2** `audio`: audio only, sized to outlive every video tier (§4)
 
   Logs share one device, one commit coordinator and one flush.
 - `mkfs` writes only the superblocks, plus zeros over the rest of the first 64 KiB and the unused tail past the last whole segment. Those areas are where foreign partition tables and signatures live; a stale backup GPT could otherwise be "repaired" over SB0. It may also discard (`BLKDISCARD`) all segments as an FTL hint. Log segments are otherwise untouched: correctness never depends on erased contents, because data from a previous format is rejected by `vol_uuid`.
@@ -65,7 +72,7 @@ These are what the tests (§11) must check.
 | 4 | crc | u32 | CRC32C of bytes 8..4095 |
 | 8 | version | u16 | 1 |
 | 10 | nlogs | u16 | ≤ 8 |
-| 12 | incompat | u32 | Feature bits a reader must understand (encryption, FEC). 0 in v1 |
+| 12 | incompat | u32 | Feature bits a reader must understand (encryption: `ENCRYPTED`, §13; FEC). 0 in v1 |
 | 16 | vol_uuid | u8[16] | |
 | 32 | sector_size | u32 | 512 |
 | 36 | pad_unit | u32 | `P` |
@@ -104,6 +111,9 @@ The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer 
 | 56 | epoch | u32 | Clock epoch at segment start (§8) |
 | 60 | rsvd | u32 | |
 | 64 | streams[16] | 48 B each | `last_kf: Ptr`, `last_rap: Ptr`, in effect at segment start |
+| 832 | rsvd | 192 B | zero |
+| 1024 | sb_copy | 576 B | *(proposed)* The superblock's bytes 0..575, so it can be rebuilt (§7.6) |
+| 1600 | rsvd | | zero to 4095 |
 
 `Ptr` (24 B) = `seg_idx u32, offset u32, seg_seq u64, pts i64`. `seg_seq` starts at 1, so an all-zero `Ptr` means none. It is valid only if the segment at `seg_idx` still carries `seg_seq`. `offset` points to the record's first fragment.
 
@@ -120,7 +130,7 @@ The record header is 64 bytes:
 | 20 | len | u32 | Payload bytes in **this fragment** |
 | 24 | prev_len | u32 | Total aligned size of the previous record, for backward traversal (0 for the first) |
 | 28 | stream_id | u8 | 0xFF for PAD |
-| 29 | ftype | u8 | `KEY=1, SEEK_P=2, OTHER=3, INFO=4, PAD=5, DIR=6` |
+| 29 | ftype | u8 | `KEY=1, SEEK_P=2, OTHER=3, INFO=4, PAD=5, DIR=6`; v2 adds `WRAP=7` (§13) |
 | 30 | flags | u16 | `FRAG_FIRST`, `FRAG_MID`, `FRAG_LAST`, `CLOCK_DISCONT` |
 | 32 | pts | i64 | Stream timebase |
 | 40 | dts_delta | i32 | `pts − dts`, in stream timebase (32 bits, like MP4's composition offset) |
@@ -168,20 +178,27 @@ A record that doesn't fit in the remaining data area is split. The first part go
 
 ## 4. Streams and logs
 
-- Audio is recorded **once**, in log 0, alongside the longest-retained video tier. Reasons:
-  1. Retention: audio must outlive every video tier.
-  2. Padding cost: a standalone 64 kb/s log would have about 1.25× WAF.
-  3. Fewer open AUs.
+- Audio is recorded **once**, in **its own log**, not alongside a video tier *(designed, not implemented; v1 put it in log 0)*. Reasons:
+  1. **Independent retention**: audio is sized for its own duration, not as a side effect of the SD tier's share; the SD tier can be resized, gated or dropped without touching audio.
+  2. **Independent policy**: audio is legally sensitive (consent laws in many jurisdictions). Its own log can be left out at `mkfs`, given a shorter retention, wiped, or (v2, §13) keyed separately, without touching video.
+  3. **Audio without video**: recording can continue while video is off (privacy zones, a covered lens), and vice versa.
+  4. **Symmetry**: every video tier is just a rendition (§9); none carries extra streams.
+
+  The two costs that kept it in log 0 in v1, and how they are handled:
+  - **Padding**: committing a 64 kb/s log every second pads about 2 KiB per 8 KiB of audio (≈1.25× WAF on that log). A low-rate log therefore **commits only whole blocks** (§6, lagging commits): no padding in steady state, at the cost of up to `P/R` (0.5 s at 64 kb/s) more audio lost on a power cut than video.
+  - **Open AUs**: three logs keep three AUs open (plus briefly a closed one's summary block). Whether the card's FTL tracks that many without internal WAF must be measured on the test card (§12).
 - Streams within a log are interleaved in arrival order. At most 16 streams per log and 8 logs per volume.
 
 ### Sizing
 
 `retention_i = size_i / rate_i`. To keep log 0 `k`× longer than log 1, set `size_i ∝ rate_i × retention_i`.
 
-| Profile | log 1 (main) | log 0 (sub + audio) | 250 GB split, k = 4 | Retention (main / sub) |
-|---|---|---|---|---|
-| 1080p | 6 Mb/s | 1.06 Mb/s | 59% / 41% | ~2.3 d / ~9 d |
-| 4K | 16 Mb/s | 1.06 Mb/s | 79% / 21% | ~1.1 d / ~4.6 d |
+| Profile | log 1 (main) | log 0 (sub) | log 2 (audio) | 250 GB split, k = 4 (main / sub / audio) | Retention (main / sub, audio) |
+|---|---|---|---|---|---|
+| 1080p | 6 Mb/s | 1 Mb/s | 64 kb/s | 58.5% / 39% / 2.5% | ~2.3 d / ~9 d |
+| 4K | 16 Mb/s | 1 Mb/s | 64 kb/s | 79% / 19.7% / 1.3% | ~1.1 d / ~4.6 d |
+
+Default `mkfs` logs become `sub:39 main:58 audio:3` (audio slightly over its share, so it outlives SD).
 
 **Endurance**: 240 TBW over 3 years ≈ 20 Mb/s average. The 4K profile (about 17 Mb/s) is inside that, with little margin. `mkfs` and the daemon should report the projected lifetime from configured rates.
 
@@ -208,7 +225,9 @@ producers ──append(stream, ftype, pts, dts, wall_ns, bytes)──▶ LogWrit
 - **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Producers hand frames over through a bounded channel. If the channel fills, the producer is told (it may drop or block); VFFS never silently drops frames.
 - **Power-fail hook (optional)**: `power_fail()` stops new device writes immediately, makes one best-effort commit within a deadline, then refuses further writes.
 
-### Recorder (`vffs record`, M4)
+### Recorder (`vffs record`, M4) *(to be removed: replaced by `cromod`, below)*
+
+TS ingest is not part of the product interface; producers write frames to `cromod`. This section describes the current test recorder until `cromod` and its test client replace it (with `e2e-record.sh` and `soak.sh` ported to the client).
 
 A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream on stdin or a FIFO (ffmpeg or an encoder's TS output); `vffs-media::ts` demuxes it (PAT/PMT, PES with 33-bit PTS/DTS unwrapped). Video elementary streams map to logs in input order (default: the first to `main`, the second to `sub`); AAC goes to log 0.
 
@@ -219,6 +238,59 @@ A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream o
 
 `scripts/e2e-record.sh` replays a two-tier + AAC TS in real time into `vffs record` and checks every frame and audio packet bit-exact with the encoder's timing; `scripts/soak.sh` runs a long CBR feed with a monitor reading the live volume.
 
+### Daemon (`cromod`) *(designed, not implemented)*
+
+The production write interface. One process owns a volume; any number of producers (encoder, audio capture, CV) send it frames over a socket. No TS, no files: one message is one frame.
+
+**One daemon per volume.** A volume is one card or several strapped together (§15). Each runs as its own instance, `cromod@NAME` (a systemd template unit), with its own socket `/run/cromo/NAME.sock` and config `/etc/cromo/NAME.toml`. Separate cards are separate volumes with separate daemons, so a failure or restart of one never touches another. `NAME` is the administrator's (`cromo0`, `cromo1`, …), never the kernel's probe order.
+
+```toml
+# /etc/cromo/cromo0.toml
+vol_uuid = "3f6c…"                                 # refuse any other card
+members  = ["/dev/disk/by-id/mmc-MTSD256AKC7MS_0x1a2b3c4d"]   # one entry per strapped card
+commit_ms = 1000
+
+[tracks]                                           # name → where it goes, who may write it
+hd     = { log = "main",  stream = 0, writers = ["encoder"] }
+sd     = { log = "sub",   stream = 0, writers = ["encoder"] }
+audio  = { log = "audio", stream = 0, writers = ["audiod"] }
+cvmeta = { log = "sub",   stream = 1, writers = ["cv"] }
+```
+
+**Card ownership.** Protection comes from who can open the card, not from the interface:
+- A udev rule gives member devices to user `cromo`, group `cromo-read`, mode 0640. Only `cromod` (and root) can write; playback processes in `cromo-read` open the volume read-only through the library (`LogReader`, `Playhead`), which never writes (I6).
+- `cromod` opens each member `O_EXCL` (and `O_DIRECT`), so mounts, auto-mounters and `mkfs` tools that also claim exclusively get "busy".
+- At start it checks every member's superblock against `vol_uuid` and refuses to run on anything else, so a swapped card is never written. It never formats: `mkfs` stays a separate, explicit tool.
+- Writes that still get through (root) are detected, not prevented: CRCs and `vol_uuid` checks make readers skip what they damaged.
+
+**Socket.** `/run/cromo/NAME.sock`, `SOCK_SEQPACKET` (the kernel keeps message boundaries), mode 0660, group `cromo-write`. The connecting process's uid/gid (`SO_PEERCRED`) is checked against each track's `writers`.
+
+**Protocol (v1).** Little-endian, each message a fixed header plus body. The protocol is the interface: producers in any language implement it directly, without linking VFFS.
+
+| Message | Body | Reply |
+|---|---|---|
+| `HELLO` | protocol version | `OK` with version, `max_inline` |
+| `OPEN` | track name, STREAM_INFO (codec, timebase, extradata) | `OK` with a track handle, or `ERR` (`unknown`, `denied`, `busy`: one writer per track) |
+| `INFO` | handle, new STREAM_INFO (parameter-set change) | none |
+| `FRAME` | handle, `ftype`, flags (`CLOCK_DISCONT`), `pts`, `dts`, `wall_ns` (0: stamped on arrival), length; payload inline up to `max_inline`, else an `SCM_RIGHTS` memfd with offset (4K keyframes are megabytes) | none |
+| `SYNC` | none | `DURABLE` with each open track's last durable frame, after the next commit |
+| `CLOSE` | handle | none |
+
+- **No silent drops** (§5): when the writer's queue is full, `cromod` stops reading the socket and the producer's `send` blocks (or returns `EAGAIN`). Blocked time is counted.
+- **Isolation:** a producer that exits closes only its own tracks; the others keep recording. A track's handle dies with its connection.
+- **Errors** after `OPEN` (a malformed frame, a write-protected card) arrive as asynchronous `ERR` messages; a read-only volume (§10) fails every track.
+- **Time and order:** `wall_ns` goes through the clock handling of §8. Tracks sharing a log are merged in wall-time order through a per-log reorder buffer (as in the test recorder, 1.5 s).
+- **Reading** does not go through the socket: playback opens the volume read-only alongside the daemon (§9, concurrency).
+
+**Tests** (to write before implementing):
+1. Protocol round trip: a test client replays ffmpeg-made H.264/H.265 + AAC elementary streams (and a synthetic meta track) as tracks; export is bit-exact with the encoder's timestamps (replaces `e2e-record.sh`).
+2. Access: `OPEN` of a track not in the config, by a uid not in `writers`, or a second writer on an open track, fails with the right `ERR`; nothing is written.
+3. Isolation: kill one producer mid-stream (including with a memfd frame in flight); other tracks continue without gaps; the killed track's frames up to its last complete message are stored.
+4. Backpressure: a slow device (SimDev with latency) makes producers block; no frame is lost or reordered.
+5. `SYNC`: after `DURABLE`, a power cut (SimDev) keeps every frame up to the reported ones.
+6. Wrong card: a member with another `vol_uuid` makes `cromod` refuse to start, with nothing written.
+7. Soak: the client drives `soak.sh` (replaces the TS feed).
+
 ## 6. Commit and durability
 
 - The card has a volatile write cache (A2), so data is durable only after `flush()`. On Linux, `flush()` = `fdatasync()` on the block device, which becomes REQ_PREFLUSH and then an SD cache flush. To verify on target kernels: whether the kernel enables the SD cache at all. If it doesn't, writes are durable on completion and flush is a no-op, which is also correct.
@@ -227,6 +299,7 @@ A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream o
 - **Deferred summary.** A closed segment's summary is written only after the next flush (the next commit). A valid summary then implies the whole data area was durable before it, so readers can trust a summary without scanning. Written together, a crash could keep the summary but lose a data chunk. The summary is durable one commit later; if a crash comes first, the segment simply has none and readers scan it. If the ring wraps onto the segment before the summary is written, it is dropped. Briefly, this leaves two AUs open per log (the closed one's last block and the new one), which SD cards handle. `Recorder::close` flushes once more so the last summaries are durable on a clean shutdown.
 - **Clock and segment boundaries.** `append` closes a full segment *before* ticking the clock for the new frame, so the summary's `t_last` and `epoch_last` describe the segment's own records. It opens the next segment *after* the tick, so `t_first` is the new frame's time.
 - Host WAF from padding is `1 + (P/2)/(R·T)`. At 1 s and 4 KiB: 8 Mb/s → 1.002, 1 Mb/s → 1.016.
+- **Lagging commits for low-rate logs** *(designed, not implemented)*. Padding every commit costs too much on a log whose rate is near `P/T` (audio at 64 kb/s writes 8 KiB/s, so a 4 KiB pad is a large fraction). At each commit such a log writes only its **whole** buffered blocks and keeps the partial tail in RAM, unless the tail's oldest record is older than `max_lag` (default 2 s), in which case it pads as usual. Steady-state audio then never pads; a sparse log (metadata) pads at most every `max_lag`. The flush is still shared, `durable_upto` simply advances less for that log, and a power cut loses at most `max(T, P/R)` of it. Applied to every log automatically (a high-rate log always has its tail younger than `max_lag`, so nothing changes for video). I7 becomes `1 + (P/2)/(R·max(T, min(max_lag, P/R)))`.
 - **Metrics**: flush latency (p50/p99/max), commit bytes, pad bytes, achieved host WAF.
 
 ## 7. Mount and recovery
@@ -317,6 +390,28 @@ Every `dir_every`-th segment (default 128, `seg_seq % dir_every == 0`) starts wi
 
 Directories are immutable and redundant. A torn or missing DIR record (CRC, chain, `rec_idx == 0`) just means probing that range.
 
+### 7.6 Superblock recovery *(proposed, not implemented)*
+
+Mount needs a superblock: the geometry (`S`, `P`), the log layout and the current `vol_uuid` are nowhere else, so if SB0 and SB1 are both lost (the first and last segments fail, or a stray tool overwrites the start of the card) every segment is intact but unreadable. To make that recoverable, every segment header carries `sb_copy` (§3.1): the superblock's first 576 bytes, verbatim.
+
+- **Cost**: none in I/O or wear. The header block is written anyway; the copy only fills bytes that are zero today. The writer already holds the superblock.
+- **Integrity**: the header CRC covers the copy. The copy's own `crc` field also checks, computed over its bytes 8..575 followed by zeros to 4095 (the superblock block is zero past 576), so a copy is validated exactly as SB0 is.
+- **Mount is unchanged**: it reads SB0/SB1 as before and never looks at `sb_copy`, and stays read-only (I6). Rebuilding is an explicit offline repair command (`vffs repair-sb`), the only tool besides `mkfs` that writes superblocks.
+
+**Finding a header without the geometry.** Segments start at multiples of `S` from the start of the device, and SB0 is segment 0, so the first log segment is at offset `S`. For each candidate `S` (powers of two, 64 KiB to 256 MiB: 13 candidates), read the 4 KiB at `k·S` for k = 1, 2, … up to a few probes, plus the same from the end of the device (the last log's segments, before SB1). A valid header (magic, CRC) with a valid `sb_copy` is a candidate superblock.
+
+**Choosing among candidates.** A card reformatted over old data still holds old headers with old copies. A candidate is accepted only if it is consistent with where it was found: the header's `vol_uuid` equals the copy's, its `seg_size` equals the candidate `S`, and its offset equals `(first_seg + seg_idx) · S` from the copy's log table for the header's `log_id`. Among accepted candidates the newest `created_ns` wins, and the repair reports any conflicting candidates and asks before writing.
+
+**Not recoverable**: a volume whose superblocks were lost before any segment was written. It holds no recordings, so `mkfs` again.
+
+**Tests** (to write before implementing):
+1. Every header written (all logs, after abandonment, after resume) carries an `sb_copy` equal to SB0's first 576 bytes, and its `crc` validates.
+2. Zero both superblocks, repair: the rebuilt SB0/SB1 are byte-identical to the originals, and the index built after repair equals the index before.
+3. Reformat with a different `S` and `vol_uuid` over an image full of old segments, write a little, zero both superblocks: repair picks the new volume, not the old.
+4. Fresh `mkfs`, zero both superblocks: repair reports the volume unrecoverable and writes nothing.
+5. Corrupt `sb_copy` in the first headers it would find: repair skips them and uses a later one.
+6. Mount never reads `sb_copy` (mount with copies zeroed behaves exactly as before), and the crash suite is unchanged.
+
 ## 8. Time
 
 Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be set badly. Plain clamping is unsafe, because a single jump to 2099 would pin all later footage there.
@@ -328,7 +423,7 @@ Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be s
 
   Inside an epoch, `t_key` never decreases. Equivalently, `t_key` decreases exactly when the epoch increments, so records don't store the epoch: recovery and indexing count the decreases. The first segment of a never-written log has `t_first = i64::MIN`.
 - **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, epoch_last, t_first, t_last, has_summary)` ordered by `seg_seq` (`vffs::LogIndex`). Epochs form contiguous runs, the **epoch spans**: `(epoch, first entry, last entry, t_start, t_end)`. A segment where the clock stepped back belongs to two spans. Each span is binary-searchable by `t_first`.
-- **Lookup** returns **all** matches (one per epoch covering t), ordered by `seg_seq`. Presentation decides how to show them; the FUSE view puts later epochs at the plain path and earlier ones with a suffix such as `-e3`.
+- **Lookup** returns **all** matches (one per epoch covering t), ordered by `seg_seq`. Presentation decides how to show them; a [`Playhead`](#playhead) takes the latest unless given an epoch.
 
 ## 9. Read path
 
@@ -350,6 +445,73 @@ let info = rd.stream_info(rap.pos, stream);                 // config in effect 
 ```
 
 Positions (`Pos`) are `(seg_seq, offset)`, which is stable and ordered. Everything returning frames re-validates `seg_seq`, so reclaimed segments read as holes, never as wrong data. If a reclaimed RAP leaves no RAP at or before `t` (ring tail), `find_time` returns the first one after `t` in the same epoch.
+
+### Playhead (`vffs::Playhead`)
+
+The API for players and transports: a **playhead** on one stream of one log returns its frames in decode order (`LogFrame`: stream, frame type, pts/dts, wall time `t_key`, epoch, `clock_discont`, payload), plus `lead_in` and `config_changed`. It holds only a position, and each call borrows a `LogReader`, so the reader can be refreshed between calls.
+
+```rust
+let mut v = Playhead::new(stream);
+v.seek_time(&rd, None, t);                                  // or Some(epoch)
+while let Some(p) = v.next(&rd) { /* p.frame, p.lead_in, p.config_changed; v.stream_info() */ }
+let mut a = Playhead::new(audio_stream);                    // audio in step with the video start
+a.seek_time(&rd, Some(first.frame.epoch), first.frame.t_key);
+```
+
+- `seek_time(rd, epoch, t)` (`None`: the latest epoch whose span covers `t`) finds the stream's first frame in that epoch with `t_key ≥ t`. For a video stream (by its `INFO`; without one, a stream that has RAPs), decoding starts at the RAP at or before it in log order. At the ring tail that RAP, or the `KEY` a `SEEK_P` depends on, may be gone; then decoding starts at the next RAP in the epoch that can be decoded. Other streams (audio) start at the frame itself. Frames before `t` are decoder lead-in: the caller decodes them and displays from `t`.
+- A `SEEK_P` start returns its GOP's `KEY` first, flagged `lead_in`; the frames between the two are skipped.
+- `seek_rap(rd, Dir::Forward | Dir::Backward)`: the next or previous decodable RAP from where decoding last started, across epochs (trick play). `seek_oldest` and `seek_newest` (the live edge) go to the ends of the log.
+- `next(rd)` returns the stream's frames in log order (`frames(rd)` is the same thing as an iterator). `clock_discont` marks clock steps, and the epoch changes where the clock stepped back. `config_changed` marks a `KEY` whose configuration differs from the previous `KEY`'s; `stream_info()` gives the configuration at the last frame read.
+- **Live**: at the end of the reader's index, `next` returns `None`. After `LogReader::refresh` it continues after its last frame, skipping anything the ring reclaimed in the meantime.
+
+### AdaptivePlayhead (`vffs::AdaptivePlayhead`) *(designed, not implemented)*
+
+One camera recorded at several resolutions, played as one stream that uses the best resolution available, within a limit the application sets. Each resolution tier is a **rendition**: a `(log, stream)` video stream. Today that means log 1 (HD) and log 0 (SD). The HD ring is shorter, so older recording exists only in SD. With motion-gated recording (the recorder writes HD only while there is motion; a recorder feature, not yet built), HD also has gaps. An `AdaptivePlayhead` drives one `Playhead` per rendition and switches between them at random-access points. It does not handle audio: audio is recorded once (§4), so the application plays it with its own `Playhead`, aligned by `t_key`.
+
+```rust
+let logs: Logs<_> = …;
+let mut v = AdaptivePlayhead::new(&logs, renditions)?;      // or AdaptivePlayhead::auto(&logs)
+v.set_policy(Policy::Max { height: 480 });                  // e.g. a small player, or low bandwidth
+v.seek_time(&logs, None, t);
+while let Some(f) = v.next(&logs) {
+    // f.frame, f.rendition, f.lead_in, f.switched, f.config_changed; v.stream_info()
+}
+```
+
+**Renditions.** `new` takes an explicit list. `auto` takes every video stream on the volume, which assumes one camera per volume. Renditions are ranked by pixel count from their `INFO`, re-read on `config_changed`, so a tier whose resolution changes is re-ranked. Each call borrows `&Logs`, as `Playhead` borrows `&LogReader`. Refresh, concurrency and live follow work the same way.
+
+**Policy** (`set_policy`, at any time):
+
+- `Auto`: the best rendition available. The default.
+- `Max { height }`: the best available rendition with height ≤ `height`. If none fits, the smallest available. The application sets it from bandwidth estimates or the size of the video element. The library has neither.
+- `Fixed(rendition)`: that rendition only, never falling back. Its gaps are skipped as a plain `Playhead` skips them.
+
+**Availability.** Rendition r is *available at* wall time T if it has a decodable RAP at or before T in the matched epoch (see Epochs), and frames of r continue to T: no gap longer than `max_gap` (default 2 s, configurable) between that RAP and T. A gap is two consecutive frames of a stream whose `t_key`s differ by more than `max_gap`. The ring tail, a recorder restart and motion gating all look the same here.
+
+**Switching** happens only where the target rendition can start decoding. The frames returned are always continuous in wall time: no frame is displayed twice, and no wall time is skipped while some allowed rendition covers it.
+
+- **Up** (the preferred rendition becomes available, or the policy allows a higher one): keep playing the current rendition until the target has a RAP at or after the current position. The switch happens at that RAP's time R: the current rendition's frames with `t_key < R`, then the target from R. There is no lead-in, so nothing is sent twice. Latency is up to one RAP interval of the target (~1 s with `SEEK_P`). To keep the cost bounded, the target is checked once per RAP of the current rendition, one summary read each.
+- **Down, planned** (the policy lowers the limit): the same rule, at the target's next RAP. It is not immediate on purpose: an immediate switch needs lead-in frames, and sending a burst of them to save bandwidth is self-defeating.
+- **Down, forced** (the current rendition stops: a gap is coming, or the ring tail): the current rendition's next frame is read ahead. If its `t_key` jumps more than `max_gap` past the last one returned, or it has none while a lower rendition has frames beyond the last one returned, the playhead switches to the best allowed rendition available just after the last frame returned. Let T be the time of the first frame of the target after the last frame returned. Decoding starts at the target's RAP at or before T, and frames with `t_key < T` come back flagged `lead_in`. That costs up to one RAP interval of extra decoding in the target. SD is cheap, and with `SEEK_P` this is ≤ ~1 s.
+- **None available**: the playhead goes on to the earliest later time that some allowed rendition covers (a gap in every tier), as a `Playhead` does. At the end of the index, `next` returns `None`: this is the live edge, not a switch.
+
+**Frames.** `AdaptiveFrame { frame: LogFrame, rendition, lead_in, switched, config_changed }`. `switched` marks the first frame from a new rendition, which is a RAP, possibly preceded by its `lead_in` frames. `stream_info()` gives the new configuration. `lead_in` means decode but do not display. It covers the `KEY` of a `SEEK_P` start and every frame before the target time. Unlike `Playhead`, the caller never compares `t_key` itself. Each frame keeps its own rendition's pts/dts, whose timebase and origin differ between renditions. The common timeline is `t_key`: a player rebases pts at each switch (for MSE, `timestampOffset`, and a new init segment or `SourceBuffer.changeType`; for MoQ, another track; for WebRTC, a renegotiation or a simulcast layer).
+
+**Seeks** follow `Playhead`. `seek_time` picks the best allowed rendition available at t, else the allowed rendition whose recording starts soonest after t. `seek_rap` steps through the current rendition's RAPs, then reapplies the policy at the new position. `seek_oldest` and `seek_newest` use the oldest or newest time of any allowed rendition, at the best rendition there.
+
+**Epochs.** Epoch numbers are counted per log (§8), so they are not comparable across logs. With motion gating, HD may be off while the clock steps back by less than the time it was off: SD starts a new epoch, but HD's next `t_key` is still later than its last, so HD does not. Cross-log matching therefore uses wall time and rank: of the spans covering T, the latest in one log matches the latest in the other, the second-latest matches the second-latest, and so on. If the target has fewer spans covering T than the current log does, the time is ambiguous, and the playhead does not switch there. It stays on the current rendition, or for a forced switch it waits for the next time with an unambiguous match. A cross-log ordering in the format would remove the ambiguity; see §12.
+
+**Tests (written before the implementation).** All on `SimDev` with two video tiers (different resolutions, timebases and GOPs, both with `SEEK_P`) and audio, checked against an oracle that computes, from whole-log reads, the wall-time coverage of each rendition and the expected output frame by frame:
+
+1. **Continuity**: over randomized gap patterns in HD (motion on and off at random times), the displayed frames (not `lead_in`) are strictly increasing in `t_key`, with no wall time skipped while some allowed rendition covers it, and every frame is genuinely recorded.
+2. **Preference**: under `Auto`, HD is played wherever it is available, except within one RAP interval after HD resumes (the wait for an up-switch).
+3. **Up-switch**: at an HD RAP, with no `lead_in`, and `switched` set on exactly that frame.
+4. **Forced down-switch**: at an HD gap, the SD frames before T are `lead_in` and start at a decodable SD RAP; the first displayed SD frame is the first after the last HD frame.
+5. **Policy changes mid-play**: `Max` and `Fixed` take effect at the target's next RAP; `Fixed` never switches and skips its own gaps.
+6. **Ring tail**: seeking to a time only SD still holds plays SD and switches up once HD's oldest time is reached.
+7. **Live**: following a recording across refreshes and ring laps while HD toggles. The result equals what a fresh playhead returns over the same data.
+8. **Epochs**: a clock step back that only SD sees (HD off at the time). The playhead does not switch at the ambiguous times and does not mix epochs.
+9. **Concurrency**: several adaptive playheads with different policies on one shared `Logs`, from several threads, with a writer and periodic refresh. Each one returns what a single-threaded run returns.
 
 ### Seek to time t
 
@@ -375,22 +537,9 @@ Readers re-validate `seg_seq` after every read. A mismatch means the segment was
 
 The oldest segment may start with fragments or mid-GOP frames whose keyframe has been reclaimed. Playback starts at its first complete RAP.
 
-### Playback view (`vffs-view`, `vffs-fuse`; M3)
+### Playback is the application's
 
-A read-only tree of fragmented MP4 files, one per fixed wall-clock window (default 60 s, UTC):
-
-```
-/<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4        latest clock epoch covering the window
-/<log>/<YYYY-MM-DD>/<HH>/<HH-MM-SS>-e<N>.mp4   earlier epochs (§8)
-```
-
-- **A file for window `[t, t + W)`** holds every frame of the log's video stream with `t_key` in the window, preceded by the decoder lead-in from that first frame's RAP: the nearest RAP at or before it in log order (`KEY`, or `KEY` + `SEEK_P` with the `KEY` one tick earlier). Consecutive files thus overlap by less than one RAP interval (~1 s with `SEEK_P`, else a GOP) and leave no gaps. The lead-in may come from an earlier epoch (a GOP continuing across a clock step) or from before a short stall; after a recording gap, the first frame is the resume keyframe, so nothing from before the gap appears.
-- **Audio** (optional; default: the first AAC stream, trying the video's own log first) covers the same wall-clock range from its own log.
-- **Listing** uses only the index: windows come from each segment's time range. A segment longer than a window may hide a recording gap (a recorder that stops and resumes keeps writing the same segment), so its windows are confirmed from the summary's RAP times, and the segment is scanned only if some remain unconfirmed. Gaps get no files, at the cost of about one segment read per gap.
-- **File layout**: `ftyp`, `moov` (duration in `mvhd`/`mehd`), `sidx` (one reference per fragment, so players can seek without reading every `moof`), then one fragment per keyframe-delimited run of video with the audio whose wall time falls in it. Building a file's layout reads its window once and keeps only box bytes and `(log position, length)` per frame. Any byte range is then synthesized on demand through a small LRU of segments, so serving a file costs about one segment of memory, not the file. A file's size, which `stat` needs, needs its layout; layouts are cached, and `ls -l` of an hour reads that hour once.
-- **Timing**: the video timeline is the stream's own dts, so variable frame rate and dropped frames come out right (a sample lasts until the next one). Audio is placed on that timeline by wall time, re-anchored at every fragment's first video frame. Frames are laid end to end while within one frame duration `d` of their target; a frame more than `d` late opens a gap (the previous frame lasts longer), and one more than `d` early is dropped. So audio never overlaps, every kept frame plays within `d` of its wall time, capture jitter is absorbed, and clock drift between audio and video costs one dropped frame or a short gap per `d` of drift.
-- **Live data**: the view refreshes the index at most every few seconds (on lookups and directory reads). A file whose window is still being recorded is re-laid out after a refresh; files whose start the ring reclaimed disappear. A read of data reclaimed since the layout was built fails (`EIO`) rather than return other data.
-- **Mount**: `vffs mount` (cargo feature `fuse`) via `fuser`: pure-Rust mount on Linux (needs `fusermount3`); on macOS, macFUSE. `fuser` 0.18 mounts through libfuse's `fuse_mount_compat25`, which macFUSE 5 stubs out (returns −1 with errno 0), so on macOS `vffs-fuse` calls `fuse_mount` itself and serves the descriptor with `Session::from_fd`. Unmount with `umount` (macOS) or `fusermount3 -u` (Linux). `vffs view` serves the same tree without FUSE (list a directory, or write a file).
+Playback targets browsers: Media Source Extensions, Media over QUIC, or WebRTC. Each wants something different (fMP4 segments, per-frame objects, RTP packets), and what they share is frames in decode order with timing and codec configuration. So the library stops at frames ([`Playhead`](#playhead)); containers, packetization and A/V alignment belong to the application. There is no MP4 code and no file view. `vffs export` writes raw streams (Annex B, ADTS) through the playhead, for checking recordings.
 
 ## 10. Health and failure handling
 
@@ -418,30 +567,11 @@ crates/
   vffs-format   on-disk structs (zerocopy), CRC32C, encode/decode; no I/O
   vffs          BlockDev trait, Volume, LogWriter, CommitCoordinator, mount/recovery, index, readers;
                 `vffs::sim` (feature `sim`): SimDev, in-memory device with a crash/fault model
-  vffs-media    H.264/H.265 Annex B + AAC ADTS parsing, avcC/hvcC, fragmented MP4 writer; no I/O
-  vffs-view     clips (fMP4 laid out once, bytes synthesized on demand), by-time tree, audio placement
-  vffs-fuse     read-only FUSE mount of the tree (Linux: pure Rust; macOS: macFUSE); not a default member
-  vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export, view; mount (feature `fuse`); verify (fsck) later
-  vffs-capi     C API (cbindgen header include/vffs.h; lib vffs_capi, static and shared): recorder, clips by time
+  vffs-media    H.264/H.265 Annex B and AAC ADTS, parsing and writing; avcC/hvcC; MPEG-TS demux; no I/O
+  vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export (raw streams), record, health; verify (fsck) later.
+                Multi-call: run as `mkfs.<type>` (a link), it acts as `mkfs`, so `mkfs -t <type>` works
   vffs-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
 ```
-
-### C port
-
-`c/` is a module-for-module port of `vffs-format`, `vffs`, the clip part of
-`vffs-view` and `vffs-media`, and `vffs-capi`, in C99 (no compiler
-extensions) plus POSIX, behind the same `vffs.h`: a program links against
-either library unchanged. Not ported: the CLI, the FUSE view, MPEG-TS
-ingest and the health query.
-
-The two are kept equivalent by a differential test (`make -C c diff`): one
-workload, built against both libraries, must leave byte-identical images
-and read back identical clips, also after a reformat, with a reader open
-while recording, from crash images (torn and lost writes, from a C port of
-`SimDev`) and from corrupt images. That makes equivalence a decision-level
-property: ties, rounding, error codes and the probe order of binary
-searches (which matters only on corrupt data) follow the Rust code. A
-change to either side's decisions needs the same change in the other.
 
 ### BlockDev trait
 
@@ -486,22 +616,301 @@ Optional fault modes:
 |---|---|---|
 | M0 ✅ | Workspace, `vffs-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
-| M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (fMP4) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
-| M3 ✅ | `vffs-fuse` with an fMP4 by-time view and optional audio | Files play in VLC/ffplay; seek works (`scripts/e2e-media.sh` on macOS/macFUSE: mounted files identical to `vffs view`, bit-exact frames and audio, frame-accurate seek; tree also checked on the test card through `vffs view`). Not yet: interactive VLC, a Linux mount, the card through the mount |
-| M4 ✅ | `RawDev` on the real card, `vffs-health`, `vffs-capi`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader), `vffs-capi` (Rust tests; C and C++ smoke builds on macOS and Linux). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. `vffs-health` works in a native slot (`vffs health`, recorder stats). Directories (§7.5) cut cold index builds by about 128×. Native slot (ARM camera SoC, write-back cache): flush p50 0.2 ms, max 6 ms; a cold open of 10.7k segments in 0.48 s instead of 17.2 s; on a physical card pull mid-recording, everything committed before the last ~1.5–2 s (commit interval plus reorder hold) survived and recording resumed on reinsert. That test found stale summaries after a reformat, now bound to their header CRC (§3.3) |
-| Later | More codecs in `vffs-media`, `ingest` and the fMP4 writer: Opus audio (`Opus` sample entry + `dOps`, 48 kHz timebase, pre-skip from OpusHead) and VP8/VP9/AV1/AV2 video (`vp08`/`vp09` + `vpcC`, `av01` + `av1C`; AV2 fourcc and config box once its MP4 binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and plays from the export |
+| M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (then fMP4; now raw streams through the playhead) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
+| M3 *(removed)* | `vffs-fuse` with an fMP4 by-time view and optional audio | Done and later dropped: browser playback (MSE, MoQ, WebRTC) needs frames, not files, so playback is the application's (§9) and the library ends at `Playhead` |
+| M4 ✅ | `RawDev` on the real card, `vffs-health`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. `vffs-health` works in a native slot (`vffs health`, recorder stats). Directories (§7.5) cut cold index builds by about 128×. Native slot (ARM camera SoC, write-back cache): flush p50 0.2 ms, max 6 ms; a cold open of 10.7k segments in 0.48 s instead of 17.2 s; on a physical card pull mid-recording, everything committed before the last ~1.5–2 s (commit interval plus reorder hold) survived and recording resumed on reinsert. That test found stale summaries after a reformat, now bound to their header CRC (§3.3) |
+| M5 *(v2)* | Encryption (§13): `ENCRYPTED` bit, `WRAP` records, per-AU AES-128-GCM with HPKE-wrapped keys; a browser player (WebCrypto + MSE) | Crash property tests also assert that no (key, nonce) pair repeats, across resumes and laps; flipping a byte of any frame or of its associated header fields fails decryption, while recovery and indexing still work without keys; an encrypted clip plays and seeks in Chrome, Firefox, Safari (macOS) and iOS Safari 17.1+, from the camera on a LAN with no cloud access |
+| Later | More codecs in `vffs-media`, `ingest` and `export`: Opus audio (extradata OpusHead, 48 kHz timebase) and VP8/VP9/AV1/AV2 video (extradata `vpcC` / `av1C`, as in MP4; AV2 once its binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and decodes from the export |
 
 ## 12. Open questions
 
 - **AU size of the test card**: `mkfs` default 4 MiB until measured, by reading `preferred_erase_size` on Linux or by timing.
 - **SD cache on target kernels**: does the kernel enable it, and do flushes reach the card? Verify with a trace or the power-cut rig.
-- **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`; clips take video timing from dts and place audio by wall time (§9, Playback view; unit-tested for ±300 ppm drift, ±8 ms jitter and dropped frames). Still open:
+- **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`, and players align audio to video by wall time (§9). Still open:
   - `ingest` invents timestamps from `--fps` (Annex B has none). Take real ones instead: from the recorder daemon (M4), or from a container or an ffprobe timestamp list.
   - an end-to-end test with real VFR / drifting media (needs timestamped ingest).
-- **FUSE mount**: tested on macOS (macFUSE 5.5, kernel backend) with an image. Still to check: a Linux mount (pure-Rust `fuser`), the card through the mount, kernel read sizes and readahead, and players or file managers that `stat` whole directories (each `stat` lays out a file).
 - **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). `vffs record` takes real pts/dts from a TS feed; B-frames (pts ≠ dts) are stored as given (`dts_delta`) but not yet tested end to end.
 - **Index build time** on large cards (§7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
+- **AdaptivePlayhead** (§9):
+  - **Cross-log time ordering**: epochs don't match across logs, so wall time is ambiguous at times one log saw a clock step and another didn't. One fix is a volume-wide commit sequence in each segment header, so a frame's place in the volume's write order is known across logs. This is a format change; is it worth it, or is "don't switch at ambiguous times" enough?
+  - **`max_gap`**: 2 s is a guess. It must be larger than the longest normal frame interval (low-fps static scenes) and smaller than the shortest motion-gated gap.
+  - **Motion-gated recording** in `vffs record`: write HD only during motion. Each HD run must start on a keyframe: request an IDR from the encoder, or keep a pre-roll buffer of HD from the last keyframe so the start of the motion isn't lost. How the target encoders report motion and accept keyframe requests is still to find out.
+  - **Same camera**: `auto` assumes all video streams on the volume show the same scene. A multi-camera volume would need a rendition group in `INFO`.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.
-- **License**: Apache-2.0/MIT dual licensing is the Rust norm; GPL-2.0 would ease a future kernel port. **This is your decision.**
-- **v2**: protected/event clips (copy to a separate log), encryption (AEAD per record, nonce `(log_id, seg_seq, rec_idx)`, signalled via `incompat`), FEC parity segments, kernel module.
+- **Growing a multi-card volume** (§15): adding a member needs every existing superblock to learn the new member table, but superblocks are written only by `mkfs`. Options: a new superblock generation written by an explicit offline `cromo add-member` (two copies per card, one at a time, so a crash leaves a valid one), or members that discover each other from headers alone.
+- **`cromod` readers**: playback opens the volume read-only beside the daemon. If that is too much privilege for a web server, a read API on a second socket (`/run/cromo/NAME.read.sock`) could serve frames instead.
+- **Open AUs with a separate audio log** (§4): three logs means three open AUs. Measure on the test card whether its FTL keeps internal WAF near 1 with three interleaved sequential streams (soak with `sub`, `main`, `audio` and compare the card's wear counter per TB written against the two-log soak).
+- **v2**: protected/event clips (copy to a separate log), encryption (designed in §13; milestone M5), pooled logs with guaranteed retention (designed in §14), FEC parity segments, kernel module.
+
+## 13. Encryption *(v2)*
+
+Not implemented. Video and audio frames are encrypted one frame at a time with AES-128-GCM, under a random key that changes at least once per segment. Each key is wrapped to the viewers' public keys with HPKE. The camera can seal frames but never open them: someone who steals the card or the whole camera can't read past recordings, and a compromised camera exposes only what it records from then on. No full-disk encryption: its key would have to live on the camera, so it protects only against card theft, and its XTS mode detects no tampering.
+
+### What is encrypted
+
+| Encrypted | Readable |
+|---|---|
+| Frame payloads: `KEY`, `SEEK_P`, `OTHER` | Superblock, segment headers, summaries, record headers (timestamps, sizes, frame types), `INFO`, `DIR`, `PAD`, `WRAP` |
+
+Everything the camera needs without a key stays readable: head finding, recovery, the segment index, seeking, ring reclaim, and serving frames with their timestamps for the application's container (`INFO` holds the codec configuration, e.g. for an MP4 header). What this reveals:
+- recording times;
+- frame sizes, so motion shows as bitrate spikes;
+- resolution, codec and profile.
+
+Padding frame sizes would hide activity at a bandwidth cost; it's left out of v2.
+
+### Format changes
+
+- **Superblock.** A new `incompat` bit, `ENCRYPTED`, so v1 readers refuse the volume. Viewers' public keys are not stored on disk. They are recorder configuration, so adding or revoking a viewer writes nothing to the card.
+- **`WRAP` record** (`ftype = 7`). It holds one data key, wrapped once for each viewer: an 8-byte key fingerprint, the 65-byte HPKE `enc`, and the 32-byte wrapped key (16 B key + 16 B tag). That's about 105 B per viewer.
+  - It's written first in every segment, after `DIR` and before `INFO`.
+  - It's written again as the first record after every resume (§7.2 step 5).
+  - Each frame after a `WRAP` record uses its key, up to the next `WRAP`. The key is drawn fresh from the OS CSPRNG each time (`getrandom`, waiting until the generator is seeded at boot).
+- **Encrypted frames.**
+  - The unit of encryption is the access unit (AU), not the fragment. An AU split across segments (§3.4) uses the key in effect at its `FRAG_FIRST`.
+  - The 16-byte tag follows the ciphertext, at the end of `FRAG_LAST`; `total_len` includes it.
+  - `payload_crc` covers ciphertext, so recovery and scanning work without keys.
+- **Nonce** (96 bits): the `rec_idx` of the AU's `FRAG_FIRST` record (u32), followed by zeros.
+
+  It's unique per key because a key lives only between its `WRAP` record and the next one, within one segment and one writer session, and `rec_idx` only grows within a segment.
+
+  The new `WRAP` after a resume is what makes this safe. Recovery resumes at the end of valid data in the head segment, so records lost in a crash are written again with the same `seg_seq` and `rec_idx` but different contents (§7.2). The nonce `(log_id, seg_seq, rec_idx)` considered earlier would repeat under the old key, which breaks GCM: it exposes both plaintexts and allows forged tags. The valid bytes that a resume writes again are identical ciphertext, so they don't count as reuse.
+- **Associated data:**
+  - from the volume and log: `vol_uuid`, `log_id`;
+  - from the record header: `stream_id`, `ftype`, `pts`, `dts_delta`, `t_key`, `total_len`, `CLOCK_DISCONT`.
+
+  A frame can't be moved to another time, stream or log, or have its type changed, without the tag failing. Fragment fields (`len`, `flags` other than `CLOCK_DISCONT`, chain CRCs) are excluded, since they differ between an AU's fragments.
+- **HPKE** (RFC 9180): base mode, `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-128-GCM`. The HPKE `info` is `"vffs-v2-wrap"`, then `vol_uuid`, `log_id`, `seg_seq` and the `WRAP` record's `rec_idx`. A wrapped key therefore opens only at its own place on the card.
+
+  P-256 and AES-GCM were chosen because browsers implement them natively in WebCrypto (ECDH P-256, HKDF and AES-GCM in every engine). Camera SoCs with ARMv8 crypto instructions run AES-GCM at far more than the card's write rate.
+- **Cost.** 16 B per frame: about 1.7 KB/s for two 30 fps video streams plus AAC, or 0.1% at 16 Mb/s. Also one `WRAP` record (about 170 B for one viewer) and one ECDH per viewer per segment, every ~2 s at 16 Mb/s.
+
+Audio stays in its own log with its own keys, so it is still stored once and mixed in at playback, whichever resolution is playing.
+
+### Not covered
+
+- **Origin authenticity.** Anyone can encrypt to a public key. Someone with the card could replace segments with their own, correctly wrapped and tagged. If recordings must serve as evidence, the camera must also sign. One option is a device key in a secure element signing each summary over a hash of the segment's records; that stays a later extension.
+- **Deletion and rollback.** Segments can be erased or old ones restored. The `seg_seq` gaps and `vol_uuid` show a reformat or a hole, but nothing proves completeness.
+
+### Playback
+
+The camera never decrypts. It serves ciphertext, and the viewer decrypts:
+
+1. **Clips.** The application's fMP4 packager emits the encrypted samples in `mdat`, with `trun` sample sizes equal to the plaintext size. Each fragment carries a box listing, for each sample:
+   - which wrapped key it uses (the `WRAP` record's contents, sent once per key);
+   - its nonce;
+   - its tag.
+
+   The box layout is to be decided; CENC's `senc`/`saiz`/`saio` structure is one candidate.
+2. **Browser.**
+   - WebCrypto unwraps each key with ECDH P-256 and HKDF, then decrypts each sample in place with AES-GCM (ciphertext plus tag).
+   - JavaScript strips the box and appends the fragment to Media Source Extensions: Chrome, Edge, Firefox and Safari on macOS, and `ManagedMediaSource` on iOS 17.1+.
+   - Seeking works at any RAP, because every frame decrypts on its own.
+
+   Not CENC with EME: Clear Key isn't supported in Safari, and FairPlay or Widevine need licences and a licence server.
+3. **Other transports** (Media over QUIC, WebRTC, through the reader API): frames pass through encrypted, with their nonce and key reference, and are decrypted at the viewer. Media over QUIC can carry them as end-to-end encrypted objects as they are. WebRTC uses its own frame encryption (SFrame, RFC 9605), so the camera would have to re-encrypt, unless a later revision makes the on-card format SFrame-compatible.
+
+### Keys
+
+- **The private key lives with the viewers.** It's created on the user's phone at onboarding; the camera receives only the public key.
+- **Local playback needs no cloud.** Apps keep the private key in secure storage, and browsers keep it as a non-extractable WebCrypto key in IndexedDB.
+- **New devices** get the key once, by QR pairing with the phone or from a cloud backup encrypted under the user's passkey or password.
+- **Several viewers:** the camera wraps each key to every one of them, or to a shared household key.
+- **Rotation and revocation:** after the recipient list changes, new segments are wrapped to the new list, and old keys age out of the ring with their video. Revocation is complete once the ring has wrapped. Video recorded earlier, and copies already exported, stay readable to the old viewer.
+
+## 14. Pooled logs *(v2, proposed)*
+
+Not implemented. In v1 every log owns a fixed range of segments, so it keeps a fixed number of bytes, and its retention in time floats with the bitrate (§4). The pool lets a log keep a **guaranteed duration** instead, with the rest of the card going to **best-effort** logs. The typical use is 30 days of SD video and audio, with HD kept for as long as the remaining space allows.
+
+### Model
+
+- **Zones.** The data area (between SB0 and SB1) is cut into zones of `zone_segs` segments (default 1 GiB: 256 × 4 MiB, so 233 zones on the test card). A zone belongs to one log at a time.
+- **A log's zones are its ring.** A log writes a zone front to back and then moves to another zone, chosen by the allocator below. Within a zone everything stays as in v1: sequential whole segments, header barrier, deferred summaries, fragmentation. WAF is unchanged.
+- **Ownership is self-describing.** Every segment header already carries `log_id`. A zone's owner is the log in its first valid header, and there is no allocation map. Changing a zone's owner is the new owner opening the zone's first segment, which the header barrier makes durable (§6).
+- **Policies** (per log):
+  - `guaranteed(T)`: keep at least the newest `T` of recorded footage.
+  - `best_effort(weight, min_zones)`: keep whatever space is left. Default `min_zones = 2`, so a best-effort log always keeps at least one full zone.
+
+### Retention is recorded duration, not calendar time
+
+A guarantee measured by the wall clock would fail at the first clock jump: one step to 2099 would make every zone look expired and hand the guaranteed footage to HD. So `T` counts **recorded** time.
+
+- Each segment header gains `rec_cum_ns`: the log's total recorded duration at the segment's start. The writer accumulates it from the gaps between consecutive `t_key`s, capping each gap at 2 s and counting 0 across a clock step or `CLOCK_DISCONT` (§8). It never decreases, and after a resume it is rebuilt from the head segment's header and records.
+- A zone of a guaranteed log is **expired** when the recorded time after it is at least `T`:
+  `rec_cum(now) − rec_cum_start(next zone of the log) ≥ T`.
+  Everything in an expired zone is older than the newest `T` of footage.
+- If the camera is off for three days, SD still holds 30 days of footage, not 27. With continuous recording, recorded time and calendar time are the same.
+
+### Allocator
+
+When a log fills its zone, it takes the first zone it finds in this order:
+
+1. a **free** zone (never written since `mkfs`, or entirely bad);
+2. an **expired** zone of a guaranteed log (that log's oldest);
+3. the oldest zone of the best-effort log with the most retained recording per unit of `weight`, if that log owns more than `min_zones`;
+4. otherwise, **shortfall**: the requesting log's own oldest zone. For a guaranteed log this breaks its guarantee, so the writer emits `retention_shortfall` and counts it.
+
+A log never gives up its head zone. A guaranteed log never takes another guaranteed log's unexpired zone. A guaranteed log reuses its own oldest zone through rule 2 once that zone expires, so in steady state it stays at `T` plus at most two zones (the partly expired oldest zone and the partly written head zone). All other space flows to best-effort logs. If the SD bitrate drops, HD grows. If SD's bitrate rises, SD takes zones from HD's tail, one zone at a time.
+
+The allocator is a pure function of the zone table, the policies and `rec_cum`. It is unit-tested on its own and needs no persistent state: after a crash the writer recomputes it.
+
+### Sizing: 30 days of SD on the test card
+
+| SD video + AAC | 30 days takes | HD (6 Mb/s) gets | HD retention |
+|---|---|---|---|
+| 1.06 Mb/s (§4 default) | 343 GB | doesn't fit | — |
+| 576 kb/s (512 + 64) | 187 GB | ≈ 61 GB | ≈ 23 h |
+| 758 kb/s | 246 GB | `min_zones` only | ≈ 45 min |
+
+Things to note:
+- The default sub profile doesn't fit 30 days on a 250 GB card. SD plus audio must average under about 750 kb/s, and in practice about 600 kb/s so that HD keeps most of a day.
+- VBR is safe in either direction: a busy week takes zones from HD, and a quiet one gives them back.
+- `mkfs` and the recorder should report the guaranteed log's projected footprint and HD's projected retention from the measured rates.
+
+### Format changes
+
+- **Superblock:** a new `incompat` bit, `POOL`, so v1 readers refuse the volume, and `zone_segs u32` at offset 576. In a pool volume, `logs[].first_seg` and `nsegs` are 0.
+- **Segment header:**
+  - `seg_idx` is the segment's index in the volume's data area, not within the log, and `Ptr.seg_idx` means the same;
+  - at offset 832: `rec_cum_ns u64`;
+  - at offset 840, 16 bytes: the log's policy at the time of writing (`class u8`, `rsvd u8`, `min_zones u16`, `weight u32`, `retain_ns u64`).
+
+  The policy is recorder configuration (`vffs_recorder_set_policy`, `vffs record --retain sub=30d`), so changing it needs no `mkfs`. It is stored in every header so that a restarted writer without configuration keeps the last policy, and so that tools can report it.
+- **Zone base.** In a zone that log L entered with `seg_seq = b`, the segment at offset `k` is live for L only if it is `CUR` for L with `seg_seq == b + k`. This replaces the v1 live window `(head_seq − n, head_seq]` (§7.3), which assumed a fixed `n`. It is stricter: every live segment's seq follows from its zone's base. The writer advances offset and seq together, as now, including on abandonment.
+
+### Mount and recovery
+
+1. **Zone table.** Probe the first header of every zone, re-probing forward up to K segments on `NONE`/`ERR`, as for bad segments (§7.3). Each probe gives the owner and the base `b = seg_seq − k`. That's 233 probes on the test card, about 70 ms in a native slot.
+2. **Per log:** sort its zones by base; the newest is the head zone. Inside it, find the head with the v1 binary search and verification scan (§7.2 steps 2–5), with `P(i) := CUR_L(i) ∧ seq(i) == b + k`.
+3. **Allocator state:** each zone's `rec_cum_start` is in the header already read in step 1, so recording can resume after step 2.
+4. **Index build** (§7.4) walks each log's zones in base order. Directories (§7.5) already list `seg_idx` explicitly, so they work unchanged; only the seq-to-index mapping goes through the zone table instead of arithmetic.
+
+**Reclaim is per zone.** Once a new owner has opened a zone's first segment, the whole zone counts as reclaimed for its previous owner (I1), and readers drop it at the next refresh. A best-effort log therefore loses one zone at a time (about 23 minutes of HD at 6 Mb/s per 1 GiB zone). A crash before the new owner's header is durable leaves the zone with its previous owner, possibly minus its first segment if the header write tore. Either way, every live segment belongs to exactly one log.
+
+### Invariants and tests
+
+- **I8 (guarantee).** A guaranteed log always retains at least `min(T, everything it recorded)` of recorded footage, unless `retention_shortfall` was reported.
+- **I9 (ownership).** Every live segment has exactly one owner, and all live segments in a zone share that owner and base.
+- Crash suite (§11): random per-log rates, including idle periods, SD bursts that force zone stealing, and clock steps both ways; power cuts in the middle of a zone handover. Check I1–I3 and I5–I9 after every crash, and check index builds from directories against a full probe.
+- Allocator property tests: on random zone tables and rate traces, the victim never violates I8 when a non-shortfall choice exists.
+
+### Not covered
+
+- **Maximum retention** (privacy rules such as "delete after 30 days"). The pool reclaims expired zones only when space is needed, so old footage can outlive `T`. Enforcing a maximum would need an active discard of expired zones and a calendar-time policy, which brings back the clock problem above.
+- **Migrating v1 volumes.** A pool volume is a `mkfs`-time choice.
+
+## 15. Multi-card volumes *(proposed, not implemented)*
+
+Several cards strapped into one larger volume: one `cromod`, one socket, one set of logs. Separate cards that are *not* strapped are simply separate volumes (§5, one daemon each).
+
+### Model
+
+- **Members.** A volume has 1–8 member cards. Every member carries its own SB0/SB1, so any one card identifies the set. All members share `vol_uuid`.
+- **Built on zones (§14).** The pool is every zone of every member. Zones are numbered across members in member order, so a global segment index (and `Ptr.seg_idx`) names a member and an offset with no table. A log's zones can lie on any members; reading a log is unchanged apart from that mapping.
+- **One segment size.** `S` must be a multiple of every member's AU; `mkfs` uses the largest AU (powers of two).
+- **Placement** (allocator rules, added to §14's):
+  1. a log's head zone is on one member at a time, so each card sees at most one open AU per log;
+  2. heads of different logs go to different members when possible (HD on one card, SD and audio on another): bandwidth adds up, and each card keeps fewer AUs open;
+  3. guaranteed logs prefer the least-worn member (§10).
+- **Commit** flushes every member that has pending writes, in parallel; a commit is durable when all of them are.
+- **Optional mirroring** of guaranteed logs: `guaranteed(T, copies = 2)` writes each of the log's zones on two members. SD and audio are small next to HD, so surviving a card failure costs little. Readers use either copy.
+
+### Failures
+
+- **A member fails or is pulled:** its zones are lost, as a bad segment range is (§7.3): each log has a time gap where its zones were (none for mirrored logs). Recording continues on the remaining members; `cromod` reports the volume degraded. When the card returns (same `vol_uuid` and member index) its zones rejoin.
+- **A member wears out** (read-only, §10): its zones stay readable and are never allocated again.
+- **Mount with a member missing** is allowed and degraded: each member's superblock lists all members, so the gaps are known.
+
+### Format changes
+
+- **Superblock:** `incompat` bit `MULTI`; `member_idx u16`, `nmembers u16`, and a member table (per member: size, AU, first global segment) after the zone fields of §14.
+- **Segment header:** none beyond §14 (the global `seg_idx` already locates the member).
+
+### Not covered
+
+- **Striping one log across cards** (segment `i` on card `i mod N`): a lost card would punch a gap every N segments into every log.
+- **Growing a volume** (adding a card later): the new card's zones could simply join the pool, but every existing member's superblock would need the new member table, and superblocks are written only by `mkfs`. Open question (§12).
+
+### Tests
+
+- Two- and three-member SimDev volumes in the crash suite, with power cuts during cross-member zone handover and during multi-member commits; I1–I3, I5–I9 after every crash.
+- Pull a member mid-recording: recording continues; the index shows gaps exactly where its zones were; reinserting it restores them.
+- Mirrored guaranteed log: lose either member, still no gap in SD and audio.
+
+## 16. Cloud mirror *(proposed, not implemented)*
+
+Opportunistically copy the volume to an object store (S3 or compatible: R2, B2, MinIO) as bandwidth permits, and play back from the card, the cloud, or both. No on-disk format change.
+
+### Segments are the objects
+
+A closed segment (summary written, §6) is immutable, self-describing (header, `INFO`, records, summary), CRC-checked, and named for good by `(vol_uuid, log, seg_seq)`, since `seg_seq` is never reused. `Ptr` and directory entries carry `seg_seq`, so references between segments resolve without card positions. At 4 MiB it is also a good object size. So mirroring uploads closed segments **verbatim**, one object each:
+
+```
+<prefix>/<vol_uuid>/<log>/seg/<seg_seq, 16 hex digits>      segment bytes, unchanged
+<prefix>/<vol_uuid>/<log>/idx/<first seg_seq, 16 hex>       index chunk: one entry per segment
+<prefix>/<vol_uuid>/superblock                              the superblock block (geometry, log names)
+```
+
+- **Index chunks** carry, per segment, the fields a directory record (§7.5) lists plus the summary's RAP table: `seg_seq`, header CRC, `epoch`, `t_first`, `t_last`, `epoch_last`, flags, RAPs. One chunk per `dir_every` segments, written when its last segment is uploaded. A cloud reader builds its index from chunks alone, without listing or opening segment objects.
+- **Keys sort by sequence.** Hex, fixed width: a `ListObjectsV2` with `StartAfter` finds the newest uploaded segment of a log.
+- **Only closed segments** with a valid summary are uploaded. The head segment stays on the card (see latency below).
+
+### Uploader (`cromo-sync`)
+
+A separate process, one per volume (`cromo-sync@NAME`), next to `cromod` (§5):
+
+- **Read-only on the card.** It is in `cromo-read` and opens the volume like playback (`LogReader` with refresh). It has network access; `cromod` has none. A compromised uploader cannot damage the card.
+- **No state on the card.** The bucket is the state: on start, per log, list the newest uploaded `seg_seq` (and index chunk) and continue from there. Uploads are idempotent (same key, same bytes), so a crash mid-upload just repeats the object.
+- **Verify before upload:** re-read the segment, check header, summary and record CRCs; a segment that fails is reported and not uploaded (the card is going bad, §10).
+- **Bandwidth:** a token-bucket limit (`rate`) plus a share of measured uplink (`share`); pauses or yields while live viewing is active (a signal from the application).
+- **Priority.** A typical uplink cannot keep up with full HD, so uploads are ordered by policy:
+
+  | Class (default order) | What | Why |
+  |---|---|---|
+  | 1 | `audio`, `sub` | small (~1 Mb/s), complete coverage |
+  | 2 | meta streams (§5 `cvmeta`) | tiny, searchable in the cloud |
+  | 3 | `main` near events | segments overlapping event windows (from CV metadata or motion, with pre/post roll) |
+  | 4 | the rest of `main` | best effort |
+
+  Within a class, oldest first, with a **deadline**: the estimated time until the card's ring reclaims the segment (from the log's fill rate). A segment whose deadline passes before upload is counted in `lost_before_upload`, never silently skipped.
+- **Latency** is the time to close a segment: about 5 s for 6 Mb/s HD, 34 s for 1 Mb/s SD, and about 9 minutes for 64 kb/s audio. Optional **tail objects** (`<log>/tail/<seg_seq>-<offset>`) upload committed data of the head segment every `tail_secs` and are deleted once the segment object exists. Live viewing does not depend on this (it is WebRTC or MoQ from the camera).
+- **Metrics:** bytes and segments uploaded per log, backlog per class, oldest unuploaded segment age, `lost_before_upload`, upload errors and retries.
+
+```toml
+# /etc/cromo/cromo0.toml
+[cloud]
+url    = "s3://bucket/cameras"   # S3-compatible endpoint, credentials from the environment
+rate   = "4M"                    # bits/s cap
+share  = 0.8                     # of measured uplink
+order  = ["audio", "sub", "meta", "main:events", "main"]
+events = { pre = "10s", post = "30s" }
+```
+
+### Reading from either place
+
+- **`SegmentSource`** under `LogReader`: `get(log, seq) → segment bytes`. Implementations:
+  - `CardSource`: the volume, as today (`seq` → index through the live window or zone table);
+  - `ObjectSource`: the bucket, with a local LRU cache of whole segments;
+  - `TieredSource`: the card while the segment is in its live window and its header still carries `seq` (checked on read, so a segment reclaimed meanwhile falls through), otherwise the bucket.
+- **Index:** a `LogIndex` built from index chunks covers the cloud; the card's covers the recent past. The tiered index is their union by `seg_seq`: cloud entries older than the card's tail, card entries from the tail to the head. Epoch spans (§8) are rebuilt over the union.
+- `Playhead` and `AdaptivePlayhead` (§9) work unchanged on any source: they need frames by time, not a device.
+- **Where playback runs:**
+  - on the camera or LAN: tiered, card first, bucket for history;
+  - in the cloud with the camera offline or gone: a service using `ObjectSource`;
+  - possibly with no server: the reader compiled to WebAssembly fetching objects through signed URLs (later).
+
+### Retention, integrity, cost
+
+- **Cloud retention** is independent of the card's: lifecycle rules by key prefix per log (e.g. `sub` 90 days, `main` 7 days).
+- **Tamper resistance:** with S3 Object Lock (WORM), uploaded footage survives a stolen camera or a compromised uploader key, as long as the key can only `PutObject`. The uploader needs no delete or overwrite permission at all.
+- **Encryption (§13):** frames are already sealed to viewers' keys, so the bucket holds no plaintext video or audio; headers, timestamps and index chunks are readable, as an index needs.
+- **Cost** (S3 standard, rough): full upload at 7 Mb/s is ~75 GB and ~19k PUTs a day (~$0.10/day in requests; storage dominates); SD + audio only is ~7× less.
+
+### Tests (to write before implementing)
+
+1. Round trip: record on SimDev, upload everything to an in-memory object store, build an `ObjectSource` index: it equals the card's index, and every frame reads back bit-exact.
+2. Restart: kill the uploader at random points (mid-object, between object and index chunk); after restart the bucket converges to the same contents, with no duplicate or missing segment.
+3. Ring overtakes upload: throttle the uploader below the recording rate; segments reclaimed first are counted in `lost_before_upload`, the priority order holds (SD complete before HD), and no reclaimed segment is uploaded with another lap's content (the `seq` check).
+4. Tiered playback across the boundary: a `Playhead` playing from cloud-only history into card-only recent footage yields the same frames as a single source holding both; also with the card removed (bucket only) and with the bucket unreachable (card only).
+5. Corruption: a segment with a bad CRC on the card is not uploaded and is reported.

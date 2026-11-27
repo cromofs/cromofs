@@ -22,6 +22,30 @@ impl AdtsConfig {
         SAMPLE_RATES.get(self.sf_index as usize).copied().unwrap_or(0)
     }
 
+    /// From an AudioSpecificConfig (the stream's extradata).
+    pub fn from_asc(asc: &[u8]) -> Result<Self> {
+        let [a, b, ..] = *asc else { return Err(Error::Truncated("AudioSpecificConfig")) };
+        let c = AdtsConfig { object_type: a >> 3, sf_index: ((a & 7) << 1) | (b >> 7), channels: (b >> 3) & 0xF };
+        if !(1..=4).contains(&c.object_type) || c.sample_rate() == 0 || c.channels > 7 {
+            return Err(Error::Unsupported("AudioSpecificConfig not expressible in ADTS"));
+        }
+        Ok(c)
+    }
+
+    /// The 7-byte ADTS header (no CRC) for a raw frame of `len` bytes.
+    pub fn header(&self, len: usize) -> [u8; 7] {
+        let n = len + 7;
+        [
+            0xFF,
+            0xF1,
+            ((self.object_type - 1) << 6) | (self.sf_index << 2) | (self.channels >> 2),
+            ((self.channels & 3) << 6) | ((n >> 11) as u8 & 3),
+            (n >> 3) as u8,
+            ((n & 7) << 5) as u8 | 0x1F,
+            0xFC,
+        ]
+    }
+
     /// AudioSpecificConfig (ISO 14496-3 §1.6.2.1).
     pub fn audio_specific_config(&self) -> [u8; 2] {
         let v: u16 = ((self.object_type as u16) << 11) | ((self.sf_index as u16) << 7) | ((self.channels as u16) << 3);
@@ -78,6 +102,15 @@ mod tests {
         let c = AdtsConfig { object_type: 2, sf_index: 3, channels: 2 };
         assert_eq!(c.audio_specific_config(), [0x11, 0x90]);
         assert_eq!(c.sample_rate(), 48000);
+    }
+
+    #[test]
+    fn header_round_trips_through_the_parser() {
+        let c = AdtsConfig::from_asc(&[0x11, 0x90]).unwrap();
+        assert_eq!(c, AdtsConfig { object_type: 2, sf_index: 3, channels: 2 });
+        let mut d = c.header(3).to_vec();
+        d.extend_from_slice(&[7, 8, 9]);
+        assert_eq!(parse_adts(&d).unwrap(), (c, vec![&[7, 8, 9][..]]));
     }
 
     #[test]

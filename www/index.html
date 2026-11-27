@@ -1,63 +1,159 @@
 <!DOCTYPE html>
-<html lang="en"><head>
+<html lang="en">
+<head>
 <meta charset="utf-8">
-<title>VFFS</title>
+<title>CromoFS: a filesystem for continuous video recording on microSD</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CromoFS is a log-structured filesystem for continuous video recording (CVR) to microSD and other managed flash. Write amplification ~1.0, power-cut safe, seeks by time.">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Log-structured filesystem for continuous video recording to microSD.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="stylesheet" href="main.css" type="text/css">
+<link rel="stylesheet" href="main.css">
 </head>
 <body>
-<h1><img src="logo.svg" alt="">VFFS</h1>
 
-<p><strong>VFFS</strong> (Video Flash Filesystem) is a log-structured filesystem
-for continuous video recording to microSD. It stores one recording as a ring of
-segments, each the size of the card's erase unit, written strictly in sequence.
-When the card is full, the oldest segment is overwritten. There are no files,
-no allocation table, and no in-place updates.</p>
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#"><img src="logo.svg" alt="" width="36" height="36">CromoFS</a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#usage">Usage</a>
+      <a href="#status">Status</a>
+      <a class="btn btn-small" href="https://github.com/">GitHub</a>
+    </nav>
+  </div>
+</header>
 
-<p><strong>VFFS</strong> keeps <em>write amplification</em> at ~1.0, is
-<em>power-cut safe</em>, <em>seeks by time</em>, and <em>plays as MP4</em>.</p>
+<main>
 
-<h2>Properties</h2>
+<section class="hero">
+  <div class="wrap">
+    <p class="eyebrow">Open source &middot; Rust &middot; Linux</p>
+    <h1>Continuous video recording that survives the power cut.</h1>
+    <p class="lead"><strong>CromoFS</strong> is a log-structured filesystem for
+    continuous video recording (CVR) to microSD and other managed flash. It keeps
+    write amplification at ~1.0, loses at most a second or two on a power cut, and
+    seeks by time.</p>
+    <div class="cta">
+      <a class="btn" href="#usage">Get started</a>
+      <a class="btn btn-ghost" href="https://github.com/">Read the design</a>
+    </div>
 
-<ul>
-<li>Write amplification: measured 1.006 over a 24 h, 236 GB soak.</li>
-<li>Power cut: commits every ~1 s; measured loss on card pull 1.5&ndash;2 s; no
-repair on mount.</li>
-<li>Reclaim: one segment (a few MB) at a time, not one clip file.</li>
-<li>Seek: binary search by timestamp; cold open of a 40 GB recording in 0.5 s.</li>
-<li>No gaps: one continuous stream, no clip-file rollover.</li>
-<li>Playback: fragmented MP4 synthesized per minute on read; read-only FUSE
-mount on Linux.</li>
-<li>Streams: main and sub video; audio stored once, muxed into either.</li>
-<li>Integrity: checksums on all data; damaged data is detected and skipped.</li>
-<li>Card health: reads wear level (Micron CMD56); a worn-out card becomes
-read-only and recordings remain readable.</li>
-</ul>
+    <dl class="stats">
+      <div><dt>1.006</dt><dd>write amplification, 24&nbsp;h / 236&nbsp;GB soak</dd></div>
+      <div><dt>1.5&ndash;2&nbsp;s</dt><dd>measured loss on card pull</dd></div>
+      <div><dt>~1.4&nbsp;s</dt><dd>to open a full 128&nbsp;GB card, cold</dd></div>
+    </dl>
+  </div>
+</section>
 
-<h2>Usage</h2>
+<section class="how">
+  <div class="wrap narrow">
+    <h2>One ring, written in order</h2>
+    <p>CromoFS stores a recording as a ring of segments, each the size of the
+    card's erase unit, written strictly in sequence. When the card is full, the
+    oldest segment is overwritten. There are no files, no allocation table, and no
+    in-place updates&mdash;so the card's controller never has to move data, and
+    there is nothing to repair after a crash.</p>
+  </div>
+</section>
 
-<ul>
-<li>Build: <code>cargo build --release -p vffs-cli --features fuse</code></li>
-<li>Format: <code>vffs mkfs /dev/mmcblk0 --force</code></li>
-<li>Record an MPEG-TS feed: <code>ffmpeg ... -f mpegts - | vffs record /dev/mmcblk0</code></li>
-<li>Mount: <code>vffs mount /dev/mmcblk0 /mnt/video</code>, then
-<code>/mnt/video/main/2026-11-12/14/14-00-00.mp4</code></li>
-<li>Embed: C API (<code>vffs.h</code>) to record frames and read clips by time.</li>
-</ul>
+<section id="features" class="features">
+  <div class="wrap">
+    <h2>Built for cameras that never stop recording</h2>
+    <div class="grid">
+      <article>
+        <h3>Flash-native</h3>
+        <p>Segments match the erase unit. Measured write amplification of 1.006
+        over a 24&nbsp;h, 236&nbsp;GB soak.</p>
+      </article>
+      <article>
+        <h3>Power-cut safe</h3>
+        <p>Commits every ~1&nbsp;s. No repair step on mount, no fsck, no
+        corrupted index.</p>
+      </article>
+      <article>
+        <h3>Seek by time</h3>
+        <p>Binary search by timestamp, with trick play and reverse playback via
+        fast-seek P-frames.</p>
+      </article>
+      <article>
+        <h3>No gaps</h3>
+        <p>One continuous stream instead of clip files. Reclaim is one segment
+        (a few MB) at a time, not a whole clip.</p>
+      </article>
+      <article>
+        <h3>Main, sub and audio</h3>
+        <p>Multiple video resolutions with separate retention; audio is stored
+        once and plays with either.</p>
+      </article>
+      <article>
+        <h3>Browser playback</h3>
+        <p>Frames in decode order with live follow. Your application packages
+        them for MSE, Media over QUIC or WebRTC.</p>
+      </article>
+      <article>
+        <h3>End-to-end checksums</h3>
+        <p>Every header and payload is CRC-checked. Damaged data is detected and
+        skipped, never played back as garbage.</p>
+      </article>
+      <article>
+        <h3>Card health</h3>
+        <p>Reads wear level (Micron CMD56). A worn-out card turns read-only and
+        recordings stay playable.</p>
+      </article>
+    </div>
+  </div>
+</section>
 
-<h2>Source Code</h2>
+<section id="usage" class="usage">
+  <div class="wrap narrow">
+    <h2>Get started</h2>
+    <div class="term" role="region" aria-label="Example commands">
+      <div class="term-bar"><span></span><span></span><span></span></div>
+<pre><code><span class="c"># install, and link the mkfs helper</span>
+cargo install --path crates/cromo-cli
+sudo ln -s "$(command -v cromo)" /usr/local/sbin/mkfs.cromofs
 
-<ul>
-<li><a href="https://github.com/">Git repository</a></li>
-<li><a href="https://github.com/">Design and on-disk format</a> (DESIGN.md)</li>
-</ul>
+<span class="c"># format a card (or: mkfs -t cromofs)</span>
+sudo mkfs.cromofs -f /dev/mmcblk0
 
-<h2>Status</h2>
+<span class="c"># record an MPEG-TS feed</span>
+ffmpeg ... -f mpegts - | cromo record /dev/mmcblk0
 
-<p>Pre-1.0; the on-disk format may change. Tested by randomized crash injection,
-and on a real card with a 24 h soak and power pulls. Codecs: H.264, H.265, AAC.
-Written in Rust for Linux; macOS for development. Licensed MIT or Apache-2.0.</p>
-</body></html>
+<span class="c"># export the last minute</span>
+cromo export /dev/mmcblk0 --at end-60 -o last.h264 --audio-out last.aac</code></pre>
+    </div>
+    <p class="muted">Codecs: H.264, H.265, AAC. Linux on ARM camera SoCs; macOS for
+    development with image files and raw devices.</p>
+  </div>
+</section>
+
+<section id="status" class="status">
+  <div class="wrap narrow">
+    <h2>Status</h2>
+    <p><span class="badge">Pre-1.0</span> The on-disk format may still change.
+    Tested by randomized crash injection with torn writes, and on a real card with
+    a 24&nbsp;h soak and power pulls.</p>
+
+    <h2 class="name-h">About the name</h2>
+    <p>Say <em>cro-mo</em>, as in chromoly: the chromium&ndash;molybdenum steel
+    (4130) of aircraft frames and roll cages. Strong, light, and resistant to
+    fatigue.</p>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap footer-inner">
+    <span><img src="logo.svg" alt="" width="18" height="18"> CromoFS</span>
+    <span class="muted">MIT license</span>
+    <nav>
+      <a href="https://github.com/">Source</a>
+      <a href="https://github.com/">Design &amp; on-disk format</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>
