@@ -59,7 +59,7 @@ fn seg_header_roundtrip() {
         epoch: 2,
         dir_every: 128,
         crc: 0,
-        streams: vec![StreamPtrs { last_kf: Some(p), last_rap: Some(p) }, StreamPtrs::default()],
+        tracks: vec![TrackPtrs { last_kf: Some(p), last_rap: Some(p) }, TrackPtrs::default()],
     };
     let b = h.encode().unwrap();
     assert_eq!(SegHeader::decode(&b[..]).unwrap(), SegHeader { crc: hdr_crc_of(&b[..]), ..h });
@@ -71,7 +71,7 @@ fn sample_rec() -> RecordHeader {
         rec_idx: 0,
         len: 0,
         prev_len: 0,
-        stream_id: 1,
+        track_id: 1,
         ftype: FType::Key,
         flags: 0,
         pts: 9000,
@@ -139,7 +139,7 @@ fn fragment_flags_validated() {
 #[test]
 fn summary_roundtrip_and_truncation() {
     let rap =
-        |i: u32| RapEntry { offset: 4096 + i * 64, stream_id: 0, ftype: FType::SeekP, pts: i as i64, t_key: i as i64 };
+        |i: u32| RapEntry { offset: 4096 + i * 64, track_id: 0, ftype: FType::SeekP, pts: i as i64, t_key: i as i64 };
     let s = Summary {
         seg_seq: 8,
         hdr_crc: 0xdead_beef,
@@ -183,11 +183,11 @@ proptest! {
     #[test]
     fn record_roundtrip(
         payload in proptest::collection::vec(any::<u8>(), 0..2000),
-        seg_seq in 1u64.., rec_idx: u32, stream_id in 0u8..16, ft in 1u8..5,
+        seg_seq in 1u64.., rec_idx: u32, track_id in 0u8..16, ft in 1u8..5,
         pts in -(1i64 << 60)..(1i64 << 60), delta: i32, t_key: i64, prev_len: u32, prev_crc: u32,
     ) {
         let mut h = RecordHeader {
-            seg_seq, rec_idx, len: 0, prev_len, stream_id,
+            seg_seq, rec_idx, len: 0, prev_len, track_id,
             ftype: FType::try_from(ft).unwrap(), flags: 0, pts, dts: pts - delta as i64, prev_crc, t_key,
             payload_crc: 0, total_len: 0,
         };
@@ -209,9 +209,9 @@ fn dts_delta_range_enforced() {
 }
 
 #[test]
-fn stream_info_roundtrip() {
-    let si = StreamInfo {
-        kind: StreamKind::Video,
+fn track_info_roundtrip() {
+    let si = TrackInfo {
+        kind: TrackKind::Video,
         codec: *b"avc1",
         timebase_num: 1,
         timebase_den: 90000,
@@ -222,8 +222,8 @@ fn stream_info_roundtrip() {
         extradata: vec![1, 2, 3, 4, 5],
     };
     let b = si.encode().unwrap();
-    assert_eq!(StreamInfo::decode(&b).unwrap(), si);
-    assert!(StreamInfo::decode(&b[..b.len() - 1]).is_err());
+    assert_eq!(TrackInfo::decode(&b).unwrap(), si);
+    assert!(TrackInfo::decode(&b[..b.len() - 1]).is_err());
 }
 
 #[test]

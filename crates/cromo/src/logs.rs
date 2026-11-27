@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use cromo_format::StreamKind;
+use cromo_format::TrackKind;
 
 use crate::dev::BlockDev;
 use crate::index::LogReader;
@@ -58,18 +58,17 @@ impl<'a, D: BlockDev> Logs<'a, D> {
         Ok(changed)
     }
 
-    /// The first video stream of a log (by its newest configs).
-    pub fn video_stream(&self, log: u16) -> Result<Option<u8>> {
-        Ok(self.get(log)?.latest_streams().into_iter().find(|(_, s)| s.kind == StreamKind::Video).map(|(id, _)| id))
+    /// The first video track of a log (by its newest configs).
+    pub fn video_track(&self, log: u16) -> Result<Option<u8>> {
+        Ok(self.get(log)?.latest_tracks().into_iter().find(|(_, s)| s.kind == TrackKind::Video).map(|(id, _)| id))
     }
 
-    /// The first log/stream whose newest config is audio, trying `first` first.
+    /// The first log/track whose newest config is audio, trying `first` first.
     pub fn find_audio(&self, first: u16) -> Result<Option<(u16, u8)>> {
         let mut order: Vec<u16> = vec![first];
         order.extend((0..self.cells.len() as u16).filter(|&l| l != first));
         for l in order {
-            if let Some((id, _)) = self.get(l)?.latest_streams().into_iter().find(|(_, s)| s.kind == StreamKind::Audio)
-            {
+            if let Some((id, _)) = self.get(l)?.latest_tracks().into_iter().find(|(_, s)| s.kind == TrackKind::Audio) {
                 return Ok(Some((l, id)));
             }
         }

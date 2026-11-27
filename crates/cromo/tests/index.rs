@@ -18,8 +18,8 @@ fn setup(nsegs: u64) -> SimDev {
     dev
 }
 
-/// Video (stream 0) at 30 fps with variable GOPs and SEEK_P every second,
-/// plus audio (stream 1) at 50 fps. `clock(i)` adjusts wall time per tick.
+/// Video (track 0) at 30 fps with variable GOPs and SEEK_P every second,
+/// plus audio (track 1) at 50 fps. `clock(i)` adjusts wall time per tick.
 struct Gen {
     rng: StdRng,
     wall: i64,
@@ -39,7 +39,7 @@ impl Gen {
         if self.tick % 2 == 0 {
             let d = vec![0xAA; self.rng.random_range(100..400)];
             let pts = self.tick * 480;
-            r.append(0, &Frame { stream_id: 1, ftype: FType::Other, pts, dts: pts, wall_ns: self.wall, data: &d })
+            r.append(0, &Frame { track_id: 1, ftype: FType::Other, pts, dts: pts, wall_ns: self.wall, data: &d })
                 .unwrap();
         }
         if self.tick % 3 == 0 {
@@ -56,7 +56,7 @@ impl Gen {
             self.gop_left -= 1;
             let d = vec![n as u8; len];
             let pts = n * 3000;
-            r.append(0, &Frame { stream_id: 0, ftype, pts, dts: pts, wall_ns: self.wall, data: &d }).unwrap();
+            r.append(0, &Frame { track_id: 0, ftype, pts, dts: pts, wall_ns: self.wall, data: &d }).unwrap();
         }
         if self.tick % 100 == 0 {
             r.commit().unwrap();
@@ -140,7 +140,7 @@ fn truncated_summary_falls_back_to_scan() {
     for i in 0..3000i64 {
         let d = [i as u8; 16];
         let ftype = if i % 10 == 0 { FType::Key } else { FType::SeekP };
-        r.append(0, &Frame { stream_id: 0, ftype, pts: i, dts: i, wall_ns: (1000 + i / 2) * SEC, data: &d }).unwrap();
+        r.append(0, &Frame { track_id: 0, ftype, pts: i, dts: i, wall_ns: (1000 + i / 2) * SEC, data: &d }).unwrap();
     }
     r.commit().unwrap();
     let vol = Volume::open(&dev).unwrap();
@@ -251,7 +251,7 @@ fn directories_make_cold_builds_cheap() {
             wall += SEC / 30;
             let ftype = if n % 120 == 1 { FType::Key } else { FType::Other };
             let d = vec![n as u8; if ftype == FType::Key { 30_000 } else { 3_000 }];
-            r.append(0, &Frame { stream_id: 0, ftype, pts: n * 3000, dts: n * 3000, wall_ns: wall, data: &d }).unwrap();
+            r.append(0, &Frame { track_id: 0, ftype, pts: n * 3000, dts: n * 3000, wall_ns: wall, data: &d }).unwrap();
             if n % 30 == 0 {
                 r.commit().unwrap();
             }
@@ -288,7 +288,7 @@ fn directories_never_vouch_for_the_ring_tail() {
         n += 1;
         wall += SEC / 30;
         let d = vec![n as u8; 4000];
-        r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: n, dts: n, wall_ns: wall, data: &d }).unwrap();
+        r.append(0, &Frame { track_id: 0, ftype: FType::Key, pts: n, dts: n, wall_ns: wall, data: &d }).unwrap();
         if n % 10 == 0 {
             r.commit().unwrap();
         }
@@ -326,7 +326,7 @@ fn summaries_from_a_previous_format_are_ignored() {
             n += 1;
             let d = vec![n as u8; 2000];
             let ftype = if n % 30 == 1 { FType::Key } else { FType::Other };
-            r.append(0, &Frame { stream_id: 0, ftype, pts: n, dts: n, wall_ns: t0 + n * SEC / 30, data: &d }).unwrap();
+            r.append(0, &Frame { track_id: 0, ftype, pts: n, dts: n, wall_ns: t0 + n * SEC / 30, data: &d }).unwrap();
             if n % 15 == 0 {
                 r.commit().unwrap();
             }

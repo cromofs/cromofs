@@ -15,7 +15,7 @@ use crate::volume::{Result, ScannedRecord, SegProbe, Volume, scan_segment};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogFrame {
-    pub stream_id: u8,
+    pub track_id: u8,
     pub ftype: FType,
     pub pts: i64,
     pub dts: i64,
@@ -295,7 +295,7 @@ impl<D: BlockDev> Iterator for FrameIter<'_, D> {
             if frag == 0 || frag == rflags::FRAG_FIRST {
                 self.pending = None;
                 let f = LogFrame {
-                    stream_id: h.stream_id,
+                    track_id: h.track_id,
                     ftype: h.ftype,
                     pts: h.pts,
                     dts: h.dts,
@@ -317,7 +317,7 @@ impl<D: BlockDev> Iterator for FrameIter<'_, D> {
             let ok = self.pending.as_ref().is_some_and(|(f, total, last_seq)| {
                 is_first_data
                     && *last_seq + 1 == seq
-                    && f.stream_id == h.stream_id
+                    && f.track_id == h.track_id
                     && f.pts == h.pts
                     && *total == h.total_len
             });

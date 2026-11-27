@@ -28,6 +28,22 @@ Status: **implementation spec, v1**. Goals live in `CLAUDE.md`; this file record
 
 ## 1. Model
 
+### Terms (aligned with Media over QUIC)
+
+CromoFS uses MoQ's names for media, so tracks and frames map one-to-one onto MoQ when they are streamed (§9). Storage terms MoQ has no equivalent for stay CromoFS's own.
+
+| Term | Meaning | MoQ |
+|---|---|---|
+| **track** | One media sequence of one kind (HD video, SD video, audio, CV metadata), identified on disk by `(log, track_id)`. Configured by `TRACK_INFO` records | track |
+| **group** | A track's frames from one `KEY` up to the next: independently decodable (a GOP for video; a single frame for audio and metadata) | group |
+| **frame** | One access unit (video frame, audio frame, metadata sample), stored as one record or a chain of fragments (§3.4) | object (one frame per object) |
+| **alternate** | One of several video tracks of the same scene at different resolutions (§9, AdaptivePlayhead) | alternate track (`altGroup` in the catalog) |
+| **publisher** | A process that sends frames to `cromod` (§5) | publisher |
+| **subscriber** | A process playing or forwarding frames (`Playhead`, a MoQ origin, the cloud uploader) | subscriber |
+| **log** | A ring of segments with its own retention; holds one or more tracks | (none: storage) |
+| **segment** | One allocation unit of a log, written once front to back | (none: storage) |
+
+
 CromoFS is a **set of circular logs on a raw block device**, not a general-purpose filesystem.
 
 - Space is reclaimed only by overwriting the oldest segment. There is **no garbage collection, no compaction, no allocation map**.
@@ -56,7 +72,7 @@ These are what the tests (§11) must check.
 
 - **Superblocks** SB0 and SB1 are identical copies, written **only by `mkfs`**, and occupy one segment each so everything stays aligned. Mount uses the first one that validates.
 - Each **log** is a contiguous range of segments with its own ring. A log is the unit of retention.
-- **Default configuration** *(audio log: designed, not implemented; today audio is stream 1 of log 0)*:
+- **Default configuration** *(audio log: designed, not implemented; today audio is track 1 of log 0)*:
   - **log 0** `sub`: low-res video, the longest video retention
   - **log 1** `main`: main video
   - **log 2** `audio`: audio only, sized to outlive every video tier (§4)
@@ -105,12 +121,12 @@ The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer 
 | 16 | vol_uuid | u8[16] | |
 | 32 | seg_seq | u64 | Per log, strictly increasing, never reused, **not** tied to position |
 | 40 | seg_idx | u32 | Physical index within the log, for self-checking |
-| 44 | nstreams | u16 | |
+| 44 | ntracks | u16 | |
 | 46 | dir_every | u16 | This writer puts a directory (§7.5) in every segment whose `seg_seq` is a multiple of this; 0 = none |
 | 48 | t_first | i64 | `t_key` of the first record (§8) |
 | 56 | epoch | u32 | Clock epoch at segment start (§8) |
 | 60 | rsvd | u32 | |
-| 64 | streams[16] | 48 B each | `last_kf: Ptr`, `last_rap: Ptr`, in effect at segment start |
+| 64 | tracks[16] | 48 B each | `last_kf: Ptr`, `last_rap: Ptr`, in effect at segment start |
 | 832 | rsvd | 192 B | zero |
 | 1024 | sb_copy | 576 B | *(proposed)* The superblock's bytes 0..575, so it can be rebuilt (§7.6) |
 | 1600 | rsvd | | zero to 4095 |
@@ -129,24 +145,24 @@ The record header is 64 bytes:
 | 16 | rec_idx | u32 | Sequential within the segment, starting at 0 |
 | 20 | len | u32 | Payload bytes in **this fragment** |
 | 24 | prev_len | u32 | Total aligned size of the previous record, for backward traversal (0 for the first) |
-| 28 | stream_id | u8 | 0xFF for PAD |
+| 28 | track_id | u8 | 0xFF for PAD |
 | 29 | ftype | u8 | `KEY=1, SEEK_P=2, OTHER=3, INFO=4, PAD=5, DIR=6`; v2 adds `WRAP=7` (§13) |
 | 30 | flags | u16 | `FRAG_FIRST`, `FRAG_MID`, `FRAG_LAST`, `CLOCK_DISCONT` |
-| 32 | pts | i64 | Stream timebase |
-| 40 | dts_delta | i32 | `pts − dts`, in stream timebase (32 bits, like MP4's composition offset) |
+| 32 | pts | i64 | Track timebase |
+| 40 | dts_delta | i32 | `pts − dts`, in track timebase (32 bits, like MP4's composition offset) |
 | 44 | prev_crc | u32 | `hdr_crc` of the previous record in this segment, or the segment header's CRC for record 0 (§7.2) |
 | 48 | t_key | i64 | ns (§8); INFO and PAD records carry the current `t_key` |
 | 56 | payload_crc | u32 | CRC32C of this fragment's payload |
 | 60 | total_len | u32 | Full payload length (same in every fragment) |
 
-- **Payload**: one access unit (video frame or audio frame) or a STREAM_INFO blob. CromoFS is codec-agnostic and never parses bitstreams.
-- **ftype** comes from the producer, which takes it from encoder metadata:
+- **Payload**: one access unit (video frame or audio frame) or a TRACK_INFO blob. CromoFS is codec-agnostic and never parses bitstreams.
+- **ftype** comes from the publisher, which takes it from encoder metadata:
   - `KEY`: IDR or keyframe
   - `SEEK_P`: references only the GOP keyframe or a long-term reference
   - `OTHER`: any other frame (audio frames use `OTHER`)
-- **STREAM_INFO** (`INFO`): `stream_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes. The encoded size is ≤ 2 KiB per stream.
+- **TRACK_INFO** (`INFO`): `track_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes. The encoded size is ≤ 2 KiB per track.
 - **Payload conventions** (`cromo-media`; CromoFS itself never looks inside payloads):
-  - video `avc1` / `hvc1`: one access unit per record, as NAL units with 4-byte big-endian length prefixes (the MP4 sample format). Parameter sets live out of band in the extradata (`avcC` / `hvcC`); when they change, the producer writes a new STREAM_INFO. AUDs are dropped. pts and dts in a 90 kHz timebase.
+  - video `avc1` / `hvc1`: one access unit per record, as NAL units with 4-byte big-endian length prefixes (the MP4 sample format). Parameter sets live out of band in the extradata (`avcC` / `hvcC`); when they change, the publisher writes a new TRACK_INFO. AUDs are dropped. pts and dts in a 90 kHz timebase.
   - audio `mp4a` (AAC): one raw AAC frame per record (no ADTS header); extradata is the AudioSpecificConfig; timebase = sample rate.
   - Opus (`Opus`, extradata = OpusHead) and VP8/VP9/AV1/AV2 video are reserved for a later milestone (see §11, Later); the tools don't ingest them yet.
 - **PAD**: a header with `len` covering the gap to the next `P` boundary. If the gap is under 64 bytes, the pad extends to the following boundary. Any trailing gap under 64 bytes at the end of the data area is zero-filled.
@@ -164,30 +180,30 @@ The record header is 64 bytes:
 | 30 | flags | u16 (`TRUNCATED`) |
 | 32 | epoch_last | u32 |
 | 36 | hdr_crc | u32 | CRC of this segment's header. Binds the summary to it: after a reformat, seqs restart at 1 in segment 0, so a stale summary from the previous volume has the right `seg_seq` at the right position |
-| 40 | raps[] | 24 B each: `offset u32, stream_id u8, ftype u8, rsvd u16, pts i64, t_key i64` (≤ 168 entries) |
+| 40 | raps[] | 24 B each: `offset u32, track_id u8, ftype u8, rsvd u16, pts i64, t_key i64` (≤ 168 entries) |
 
 The RAP table lists every `KEY` and `SEEK_P`; audio isn't indexed. If the table overflows, it is truncated and readers scan. A segment whose summary is missing or invalid (the head segment, or a torn one) is scanned.
 
 ### 3.4 Fragmentation
 
-A record that doesn't fit in the remaining data area is split. The first part goes in this segment with `FRAG_FIRST`, and the rest continues at the start of the next segment's data area, after its header and STREAM_INFO records, with `FRAG_MID` and `FRAG_LAST`.
+A record that doesn't fit in the remaining data area is split. The first part goes in this segment with `FRAG_FIRST`, and the rest continues at the start of the next segment's data area, after its header and TRACK_INFO records, with `FRAG_MID` and `FRAG_LAST`.
 
 - **Why fragment?** Every segment is then written completely and sequentially, so the FTL never sees a partially overwritten AU, which would be internal WAF. The alternative is padding a tail gap of up to a whole keyframe (1–3 MB at 4K).
-- Readers reassemble fragments by `(stream_id, pts)` across consecutive segments. A fragment whose predecessor was reclaimed or lost is dropped.
+- Readers reassemble fragments by `(track_id, pts)` across consecutive segments. A fragment whose predecessor was reclaimed or lost is dropped.
 - `Ptr` and RAP offsets always point at `FRAG_FIRST`.
 
-## 4. Streams and logs
+## 4. Tracks and logs
 
 - Audio is recorded **once**, in **its own log**, not alongside a video tier *(designed, not implemented; v1 put it in log 0)*. Reasons:
   1. **Independent retention**: audio is sized for its own duration, not as a side effect of the SD tier's share; the SD tier can be resized, gated or dropped without touching audio.
   2. **Independent policy**: audio is legally sensitive (consent laws in many jurisdictions). Its own log can be left out at `mkfs`, given a shorter retention, wiped, or (v2, §13) keyed separately, without touching video.
   3. **Audio without video**: recording can continue while video is off (privacy zones, a covered lens), and vice versa.
-  4. **Symmetry**: every video tier is just a rendition (§9); none carries extra streams.
+  4. **Symmetry**: every video tier is just an alternate (§9); none carries extra tracks.
 
   The two costs that kept it in log 0 in v1, and how they are handled:
   - **Padding**: committing a 64 kb/s log every second pads about 2 KiB per 8 KiB of audio (≈1.25× WAF on that log). A low-rate log therefore **commits only whole blocks** (§6, lagging commits): no padding in steady state, at the cost of up to `P/R` (0.5 s at 64 kb/s) more audio lost on a power cut than video.
   - **Open AUs**: three logs keep three AUs open (plus briefly a closed one's summary block). Whether the card's FTL tracks that many without internal WAF must be measured on the test card (§12).
-- Streams within a log are interleaved in arrival order. At most 16 streams per log and 8 logs per volume.
+- Tracks within a log are interleaved in arrival order. At most 16 tracks per log and 8 logs per volume.
 
 ### Sizing
 
@@ -205,34 +221,34 @@ Default `mkfs` logs become `sub:39 main:58 audio:3` (audio slightly over its sha
 ## 5. Write path
 
 ```
-producers ──append(stream, ftype, pts, dts, wall_ns, bytes)──▶ LogWriter[log]  (RAM buffer)
+publishers ──append(track, ftype, pts, dts, wall_ns, bytes)──▶ LogWriter[log]  (RAM buffer)
                                                                    │
                          CommitCoordinator (every T, or after KEY) ┘──▶ pwrite (O_DIRECT, aligned) ──▶ flush
 ```
 
 - **`LogWriter`** owns one log's open segment and keeps in RAM:
   - the write offset;
-  - `last_kf`/`last_rap` per stream;
+  - `last_kf`/`last_rap` per track;
   - the open segment's RAP list;
-  - the stream configs;
+  - the track configs;
   - the clock state (§8).
 
-  It serializes records into an aligned buffer and writes out full 256 KiB chunks as they fill. It also writes the segment header and STREAM_INFO records on segment entry, fragments records at the boundary, and writes the summary when the data area is full.
+  It serializes records into an aligned buffer and writes out full 256 KiB chunks as they fill. It also writes the segment header and TRACK_INFO records on segment entry, fragments records at the boundary, and writes the summary when the data area is full.
 - **`CommitCoordinator`** runs one commit per device:
   1. for each log: pad to `P`, then write the remaining buffer;
   2. issue a single `flush()`;
   3. advance each log's `durable_upto` (a `(seg_seq, rec_idx)` per log) and wake any waiters.
-- **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Producers hand frames over through a bounded channel. If the channel fills, the producer is told (it may drop or block); CromoFS never silently drops frames.
+- **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Publishers hand frames over through a bounded channel. If the channel fills, the publisher is told (it may drop or block); CromoFS never silently drops frames.
 - **Power-fail hook (optional)**: `power_fail()` stops new device writes immediately, makes one best-effort commit within a deadline, then refuses further writes.
 
 ### Recorder (`cromo record`, M4) *(to be removed: replaced by `cromod`, below)*
 
-TS ingest is not part of the product interface; producers write frames to `cromod`. This section describes the current test recorder until `cromod` and its test client replace it (with `e2e-record.sh` and `soak.sh` ported to the client).
+TS ingest is not part of the product interface; publishers write frames to `cromod`. This section describes the current test recorder until `cromod` and its test client replace it (with `e2e-record.sh` and `soak.sh` ported to the client).
 
 A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream on stdin or a FIFO (ffmpeg or an encoder's TS output); `cromo-media::ts` demuxes it (PAT/PMT, PES with 33-bit PTS/DTS unwrapped). Video elementary streams map to logs in input order (default: the first to `main`, the second to `sub`); AAC goes to log 0.
 
-- **Timestamps** are the encoder's pts/dts. **Wall time** follows the encoder clock from one anchor `(dts, system time)` shared by all streams, so it is smooth and A/V-consistent; when arrival drifts more than 2 s from the prediction (a clock step, a stalled encoder), the anchor resets, and a step back becomes a new clock epoch (§8).
-- **Ordering**: the TS muxer interleaves streams only roughly, so frames wait in a 1.5 s reorder buffer and reach each log in wall-time order. Later stragglers are clamped and counted (`late`).
+- **Timestamps** are the encoder's pts/dts. **Wall time** follows the encoder clock from one anchor `(dts, system time)` shared by all tracks, so it is smooth and A/V-consistent; when arrival drifts more than 2 s from the prediction (a clock step, a stalled encoder), the anchor resets, and a step back becomes a new clock epoch (§8).
+- **Ordering**: the TS muxer interleaves tracks only roughly, so frames wait in a 1.5 s reorder buffer and reach each log in wall-time order. Later stragglers are clamped and counted (`late`).
 - **Commits** every `--commit-ms` (1 s) and after each keyframe. SIGINT/SIGTERM or end of input drains the buffer, commits and closes.
 - **Metrics**: every `--stats-secs`, a line on stderr and a JSON object to `--stats-file`: frames, bytes, write rate, host WAF, commits, flush latency p50/p99/max, resyncs, late frames, TS drops.
 
@@ -240,7 +256,7 @@ A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream o
 
 ### Daemon (`cromod`) *(designed, not implemented)*
 
-The production write interface. One process owns a volume; any number of producers (encoder, audio capture, CV) send it frames over a socket. No TS, no files: one message is one frame.
+The production write interface. One process owns a volume; any number of publishers (encoder, audio capture, CV) send it frames over a socket. No TS, no files: one message is one frame.
 
 **One daemon per volume.** A volume is one card or several strapped together (§15). Each runs as its own instance, `cromod@NAME` (a systemd template unit), with its own socket `/run/cromo/NAME.sock` and config `/etc/cromo/NAME.toml`. Separate cards are separate volumes with separate daemons, so a failure or restart of one never touches another. `NAME` is the administrator's (`cromo0`, `cromo1`, …), never the kernel's probe order.
 
@@ -250,11 +266,11 @@ vol_uuid = "3f6c…"                                 # refuse any other card
 members  = ["/dev/disk/by-id/mmc-MTSD256AKC7MS_0x1a2b3c4d"]   # one entry per strapped card
 commit_ms = 1000
 
-[tracks]                                           # name → where it goes, who may write it
-hd     = { log = "main",  stream = 0, writers = ["encoder"] }
-sd     = { log = "sub",   stream = 0, writers = ["encoder"] }
-audio  = { log = "audio", stream = 0, writers = ["audiod"] }
-cvmeta = { log = "sub",   stream = 1, writers = ["cv"] }
+[tracks]                                           # MoQ track name → log and track id there, who may publish it
+hd     = { log = "main",  id = 0, writers = ["encoder"] }
+sd     = { log = "sub",   id = 0, writers = ["encoder"] }
+audio  = { log = "audio", id = 0, writers = ["audiod"] }
+cvmeta = { log = "sub",   id = 1, writers = ["cv"] }
 ```
 
 **Card ownership.** Protection comes from who can open the card, not from the interface:
@@ -265,28 +281,28 @@ cvmeta = { log = "sub",   stream = 1, writers = ["cv"] }
 
 **Socket.** `/run/cromo/NAME.sock`, `SOCK_SEQPACKET` (the kernel keeps message boundaries), mode 0660, group `cromo-write`. The connecting process's uid/gid (`SO_PEERCRED`) is checked against each track's `writers`.
 
-**Protocol (v1).** Little-endian, each message a fixed header plus body. The protocol is the interface: producers in any language implement it directly, without linking CromoFS.
+**Protocol (v1).** Little-endian, each message a fixed header plus body. The protocol is the interface: publishers in any language implement it directly, without linking CromoFS.
 
 | Message | Body | Reply |
 |---|---|---|
 | `HELLO` | protocol version | `OK` with version, `max_inline` |
-| `OPEN` | track name, STREAM_INFO (codec, timebase, extradata) | `OK` with a track handle, or `ERR` (`unknown`, `denied`, `busy`: one writer per track) |
-| `INFO` | handle, new STREAM_INFO (parameter-set change) | none |
-| `FRAME` | handle, `ftype`, flags (`CLOCK_DISCONT`), `pts`, `dts`, `wall_ns` (0: stamped on arrival), length; payload inline up to `max_inline`, else an `SCM_RIGHTS` memfd with offset (4K keyframes are megabytes) | none |
+| `PUBLISH` | track name, TRACK_INFO (codec, timebase, extradata) | `OK` with a track handle, or `ERR` (`unknown`, `denied`, `busy`: one writer per track) |
+| `INFO` | handle, new TRACK_INFO (parameter-set change) | none |
+| `OBJECT` | handle, `ftype`, flags (`CLOCK_DISCONT`), `pts`, `dts`, `wall_ns` (0: stamped on arrival), length; payload inline up to `max_inline`, else an `SCM_RIGHTS` memfd with offset (4K keyframes are megabytes) | none |
 | `SYNC` | none | `DURABLE` with each open track's last durable frame, after the next commit |
-| `CLOSE` | handle | none |
+| `PUBLISH_DONE` | handle | none |
 
-- **No silent drops** (§5): when the writer's queue is full, `cromod` stops reading the socket and the producer's `send` blocks (or returns `EAGAIN`). Blocked time is counted.
-- **Isolation:** a producer that exits closes only its own tracks; the others keep recording. A track's handle dies with its connection.
-- **Errors** after `OPEN` (a malformed frame, a write-protected card) arrive as asynchronous `ERR` messages; a read-only volume (§10) fails every track.
+- **No silent drops** (§5): when the writer's queue is full, `cromod` stops reading the socket and the publisher's `send` blocks (or returns `EAGAIN`). Blocked time is counted.
+- **Isolation:** a publisher that exits closes only its own tracks; the others keep recording. A track's handle dies with its connection.
+- **Errors** after `PUBLISH` (a malformed frame, a write-protected card) arrive as asynchronous `ERR` messages; a read-only volume (§10) fails every track.
 - **Time and order:** `wall_ns` goes through the clock handling of §8. Tracks sharing a log are merged in wall-time order through a per-log reorder buffer (as in the test recorder, 1.5 s).
 - **Reading** does not go through the socket: playback opens the volume read-only alongside the daemon (§9, concurrency).
 
 **Tests** (to write before implementing):
 1. Protocol round trip: a test client replays ffmpeg-made H.264/H.265 + AAC elementary streams (and a synthetic meta track) as tracks; export is bit-exact with the encoder's timestamps (replaces `e2e-record.sh`).
-2. Access: `OPEN` of a track not in the config, by a uid not in `writers`, or a second writer on an open track, fails with the right `ERR`; nothing is written.
-3. Isolation: kill one producer mid-stream (including with a memfd frame in flight); other tracks continue without gaps; the killed track's frames up to its last complete message are stored.
-4. Backpressure: a slow device (SimDev with latency) makes producers block; no frame is lost or reordered.
+2. Access: `PUBLISH` of a track not in the config, by a uid not in `writers`, or a second writer on an open track, fails with the right `ERR`; nothing is written.
+3. Isolation: kill one publisher mid-track (including with a memfd frame in flight); other tracks continue without gaps; the killed track's frames up to its last complete message are stored.
+4. Backpressure: a slow device (SimDev with latency) makes publishers block; no frame is lost or reordered.
 5. `SYNC`: after `DURABLE`, a power cut (SimDev) keeps every frame up to the reported ones.
 6. Wrong card: a member with another `vol_uuid` makes `cromod` refuse to start, with nothing written.
 7. Soak: the client drives `soak.sh` (replaces the TS feed).
@@ -332,9 +348,9 @@ When probing segment `i`, read and classify its header:
    - **Why at `end`?** Resuming at `align_up(end, P)` would leave garbage between `end` and the next record, and every later scan would stop there.
    - **Why this is safe (I4):** commits always end on `P` boundaries, so that block holds no committed data.
 
-   Also rebuild the RAP list, `last_kf`/`last_rap`, the stream infos and the clock from the scan:
+   Also rebuild the RAP list, `last_kf`/`last_rap`, the track infos and the clock from the scan:
    - The epoch is the header's epoch plus the number of `t_key` decreases among the records.
-   - If the head segment has no INFO records, stream infos are taken from the previous segment.
+   - If the head segment has no INFO records, track infos are taken from the previous segment.
 
    **If the head segment is full but its summary is missing**, the summary is written on the first write after mount. If the summary is present, the next write opens the next segment. Mount itself never writes (I6).
 6. **Tail**: the oldest `CUR` segment. That's head + 1 when the ring is full; otherwise the first `CUR`.
@@ -432,78 +448,78 @@ Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be s
 ```rust
 let vol = Volume::open(dev)?;
 let rd = LogReader::open(&vol, log_id)?;                    // builds the index (§7.4)
-for rap in rd.find_time(stream, t) {                        // one per clock epoch covering t, in log order
-    let frames = rd.decode_from(&rap).unwrap();             // KEY, then SEEK_P, then the stream forward
+for rap in rd.find_time(track, t) {                        // one per clock epoch covering t, in log order
+    let frames = rd.decode_from(&rap).unwrap();             // KEY, then SEEK_P, then the track forward
     for f in frames { /* f.pts, f.dts, f.ftype, f.t_key, f.epoch, f.data */ }
 }
-let rap = rd.rap_at_or_before(stream, &span, t);            // trick play, within one epoch span
+let rap = rd.rap_at_or_before(track, &span, t);            // trick play, within one epoch span
 let units = rd.decodable(&rap);                             // [KEY] or [KEY, SEEK_P]
-let back = rd.raps_backward(stream, rap.pos);               // fast rewind (log order, crosses epochs)
-let fwd = rd.raps_forward(stream, rap.pos);
-let audio = rd.frames_at_time(&span, t);                    // non-RAP streams: skip t_key < t
-let info = rd.stream_info(rap.pos, stream);                 // config in effect at a position
+let back = rd.raps_backward(track, rap.pos);               // fast rewind (log order, crosses epochs)
+let fwd = rd.raps_forward(track, rap.pos);
+let audio = rd.frames_at_time(&span, t);                    // non-RAP tracks: skip t_key < t
+let info = rd.track_info(rap.pos, track);                 // config in effect at a position
 ```
 
 Positions (`Pos`) are `(seg_seq, offset)`, which is stable and ordered. Everything returning frames re-validates `seg_seq`, so reclaimed segments read as holes, never as wrong data. If a reclaimed RAP leaves no RAP at or before `t` (ring tail), `find_time` returns the first one after `t` in the same epoch.
 
 ### Playhead (`cromo::Playhead`)
 
-The API for players and transports: a **playhead** on one stream of one log returns its frames in decode order (`LogFrame`: stream, frame type, pts/dts, wall time `t_key`, epoch, `clock_discont`, payload), plus `lead_in` and `config_changed`. It holds only a position, and each call borrows a `LogReader`, so the reader can be refreshed between calls.
+The API for players and transports: a **playhead** on one track of one log returns its frames in decode order (`LogFrame`: track, frame type, pts/dts, wall time `t_key`, epoch, `clock_discont`, payload), plus `lead_in` and `config_changed`. It holds only a position, and each call borrows a `LogReader`, so the reader can be refreshed between calls.
 
 ```rust
-let mut v = Playhead::new(stream);
+let mut v = Playhead::new(track);
 v.seek_time(&rd, None, t);                                  // or Some(epoch)
-while let Some(p) = v.next(&rd) { /* p.frame, p.lead_in, p.config_changed; v.stream_info() */ }
-let mut a = Playhead::new(audio_stream);                    // audio in step with the video start
+while let Some(p) = v.next(&rd) { /* p.frame, p.lead_in, p.config_changed; v.track_info() */ }
+let mut a = Playhead::new(audio_track);                    // audio in step with the video start
 a.seek_time(&rd, Some(first.frame.epoch), first.frame.t_key);
 ```
 
-- `seek_time(rd, epoch, t)` (`None`: the latest epoch whose span covers `t`) finds the stream's first frame in that epoch with `t_key ≥ t`. For a video stream (by its `INFO`; without one, a stream that has RAPs), decoding starts at the RAP at or before it in log order. At the ring tail that RAP, or the `KEY` a `SEEK_P` depends on, may be gone; then decoding starts at the next RAP in the epoch that can be decoded. Other streams (audio) start at the frame itself. Frames before `t` are decoder lead-in: the caller decodes them and displays from `t`.
+- `seek_time(rd, epoch, t)` (`None`: the latest epoch whose span covers `t`) finds the track's first frame in that epoch with `t_key ≥ t`. For a video track (by its `INFO`; without one, a track that has RAPs), decoding starts at the RAP at or before it in log order. At the ring tail that RAP, or the `KEY` a `SEEK_P` depends on, may be gone; then decoding starts at the next RAP in the epoch that can be decoded. Other tracks (audio) start at the frame itself. Frames before `t` are decoder lead-in: the caller decodes them and displays from `t`.
 - A `SEEK_P` start returns its GOP's `KEY` first, flagged `lead_in`; the frames between the two are skipped.
 - `seek_rap(rd, Dir::Forward | Dir::Backward)`: the next or previous decodable RAP from where decoding last started, across epochs (trick play). `seek_oldest` and `seek_newest` (the live edge) go to the ends of the log.
-- `next(rd)` returns the stream's frames in log order (`frames(rd)` is the same thing as an iterator). `clock_discont` marks clock steps, and the epoch changes where the clock stepped back. `config_changed` marks a `KEY` whose configuration differs from the previous `KEY`'s; `stream_info()` gives the configuration at the last frame read.
+- `next(rd)` returns the track's frames in log order (`frames(rd)` is the same thing as an iterator). `clock_discont` marks clock steps, and the epoch changes where the clock stepped back. `config_changed` marks a `KEY` whose configuration differs from the previous `KEY`'s; `track_info()` gives the configuration at the last frame read.
 - **Live**: at the end of the reader's index, `next` returns `None`. After `LogReader::refresh` it continues after its last frame, skipping anything the ring reclaimed in the meantime.
 
 ### AdaptivePlayhead (`cromo::AdaptivePlayhead`) *(designed, not implemented)*
 
-One camera recorded at several resolutions, played as one stream that uses the best resolution available, within a limit the application sets. Each resolution tier is a **rendition**: a `(log, stream)` video stream. Today that means log 1 (HD) and log 0 (SD). The HD ring is shorter, so older recording exists only in SD. With motion-gated recording (the recorder writes HD only while there is motion; a recorder feature, not yet built), HD also has gaps. An `AdaptivePlayhead` drives one `Playhead` per rendition and switches between them at random-access points. It does not handle audio: audio is recorded once (§4), so the application plays it with its own `Playhead`, aligned by `t_key`.
+One camera recorded at several resolutions, played as one track that uses the best resolution available, within a limit the application sets. Each resolution tier is an **alternate**: a `(log, track)` video track, one of a set of alternate tracks of the same content (an `altGroup` in a MoQ catalog). Today that means log 1 (HD) and log 0 (SD). The HD ring is shorter, so older recording exists only in SD. With motion-gated recording (the recorder writes HD only while there is motion; a recorder feature, not yet built), HD also has gaps. An `AdaptivePlayhead` drives one `Playhead` per alternate and switches between them at random-access points. It does not handle audio: audio is recorded once (§4), so the application plays it with its own `Playhead`, aligned by `t_key`.
 
 ```rust
 let logs: Logs<_> = …;
-let mut v = AdaptivePlayhead::new(&logs, renditions)?;      // or AdaptivePlayhead::auto(&logs)
+let mut v = AdaptivePlayhead::new(&logs, alternates)?;      // or AdaptivePlayhead::auto(&logs)
 v.set_policy(Policy::Max { height: 480 });                  // e.g. a small player, or low bandwidth
 v.seek_time(&logs, None, t);
 while let Some(f) = v.next(&logs) {
-    // f.frame, f.rendition, f.lead_in, f.switched, f.config_changed; v.stream_info()
+    // f.frame, f.alternate, f.lead_in, f.switched, f.config_changed; v.track_info()
 }
 ```
 
-**Renditions.** `new` takes an explicit list. `auto` takes every video stream on the volume, which assumes one camera per volume. Renditions are ranked by pixel count from their `INFO`, re-read on `config_changed`, so a tier whose resolution changes is re-ranked. Each call borrows `&Logs`, as `Playhead` borrows `&LogReader`. Refresh, concurrency and live follow work the same way.
+**Renditions.** `new` takes an explicit list. `auto` takes every video track on the volume, which assumes one camera per volume. Renditions are ranked by pixel count from their `INFO`, re-read on `config_changed`, so a tier whose resolution changes is re-ranked. Each call borrows `&Logs`, as `Playhead` borrows `&LogReader`. Refresh, concurrency and live follow work the same way.
 
 **Policy** (`set_policy`, at any time):
 
-- `Auto`: the best rendition available. The default.
-- `Max { height }`: the best available rendition with height ≤ `height`. If none fits, the smallest available. The application sets it from bandwidth estimates or the size of the video element. The library has neither.
-- `Fixed(rendition)`: that rendition only, never falling back. Its gaps are skipped as a plain `Playhead` skips them.
+- `Auto`: the best alternate available. The default.
+- `Max { height }`: the best available alternate with height ≤ `height`. If none fits, the smallest available. The application sets it from bandwidth estimates or the size of the video element. The library has neither.
+- `Fixed(alternate)`: that alternate only, never falling back. Its gaps are skipped as a plain `Playhead` skips them.
 
-**Availability.** Rendition r is *available at* wall time T if it has a decodable RAP at or before T in the matched epoch (see Epochs), and frames of r continue to T: no gap longer than `max_gap` (default 2 s, configurable) between that RAP and T. A gap is two consecutive frames of a stream whose `t_key`s differ by more than `max_gap`. The ring tail, a recorder restart and motion gating all look the same here.
+**Availability.** Alternate r is *available at* wall time T if it has a decodable RAP at or before T in the matched epoch (see Epochs), and frames of r continue to T: no gap longer than `max_gap` (default 2 s, configurable) between that RAP and T. A gap is two consecutive frames of a track whose `t_key`s differ by more than `max_gap`. The ring tail, a recorder restart and motion gating all look the same here.
 
-**Switching** happens only where the target rendition can start decoding. The frames returned are always continuous in wall time: no frame is displayed twice, and no wall time is skipped while some allowed rendition covers it.
+**Switching** happens only where the target alternate can start decoding. The frames returned are always continuous in wall time: no frame is displayed twice, and no wall time is skipped while some allowed alternate covers it.
 
-- **Up** (the preferred rendition becomes available, or the policy allows a higher one): keep playing the current rendition until the target has a RAP at or after the current position. The switch happens at that RAP's time R: the current rendition's frames with `t_key < R`, then the target from R. There is no lead-in, so nothing is sent twice. Latency is up to one RAP interval of the target (~1 s with `SEEK_P`). To keep the cost bounded, the target is checked once per RAP of the current rendition, one summary read each.
+- **Up** (the preferred alternate becomes available, or the policy allows a higher one): keep playing the current alternate until the target has a RAP at or after the current position. The switch happens at that RAP's time R: the current alternate's frames with `t_key < R`, then the target from R. There is no lead-in, so nothing is sent twice. Latency is up to one RAP interval of the target (~1 s with `SEEK_P`). To keep the cost bounded, the target is checked once per RAP of the current alternate, one summary read each.
 - **Down, planned** (the policy lowers the limit): the same rule, at the target's next RAP. It is not immediate on purpose: an immediate switch needs lead-in frames, and sending a burst of them to save bandwidth is self-defeating.
-- **Down, forced** (the current rendition stops: a gap is coming, or the ring tail): the current rendition's next frame is read ahead. If its `t_key` jumps more than `max_gap` past the last one returned, or it has none while a lower rendition has frames beyond the last one returned, the playhead switches to the best allowed rendition available just after the last frame returned. Let T be the time of the first frame of the target after the last frame returned. Decoding starts at the target's RAP at or before T, and frames with `t_key < T` come back flagged `lead_in`. That costs up to one RAP interval of extra decoding in the target. SD is cheap, and with `SEEK_P` this is ≤ ~1 s.
-- **None available**: the playhead goes on to the earliest later time that some allowed rendition covers (a gap in every tier), as a `Playhead` does. At the end of the index, `next` returns `None`: this is the live edge, not a switch.
+- **Down, forced** (the current alternate stops: a gap is coming, or the ring tail): the current alternate's next frame is read ahead. If its `t_key` jumps more than `max_gap` past the last one returned, or it has none while a lower alternate has frames beyond the last one returned, the playhead switches to the best allowed alternate available just after the last frame returned. Let T be the time of the first frame of the target after the last frame returned. Decoding starts at the target's RAP at or before T, and frames with `t_key < T` come back flagged `lead_in`. That costs up to one RAP interval of extra decoding in the target. SD is cheap, and with `SEEK_P` this is ≤ ~1 s.
+- **None available**: the playhead goes on to the earliest later time that some allowed alternate covers (a gap in every tier), as a `Playhead` does. At the end of the index, `next` returns `None`: this is the live edge, not a switch.
 
-**Frames.** `AdaptiveFrame { frame: LogFrame, rendition, lead_in, switched, config_changed }`. `switched` marks the first frame from a new rendition, which is a RAP, possibly preceded by its `lead_in` frames. `stream_info()` gives the new configuration. `lead_in` means decode but do not display. It covers the `KEY` of a `SEEK_P` start and every frame before the target time. Unlike `Playhead`, the caller never compares `t_key` itself. Each frame keeps its own rendition's pts/dts, whose timebase and origin differ between renditions. The common timeline is `t_key`: a player rebases pts at each switch (for MSE, `timestampOffset`, and a new init segment or `SourceBuffer.changeType`; for MoQ, another track; for WebRTC, a renegotiation or a simulcast layer).
+**Frames.** `AdaptiveFrame { frame: LogFrame, alternate, lead_in, switched, config_changed }`. `switched` marks the first frame from a new alternate, which is a RAP, possibly preceded by its `lead_in` frames. `track_info()` gives the new configuration. `lead_in` means decode but do not display. It covers the `KEY` of a `SEEK_P` start and every frame before the target time. Unlike `Playhead`, the caller never compares `t_key` itself. Each frame keeps its own alternate's pts/dts, whose timebase and origin differ between alternates. The common timeline is `t_key`: a player rebases pts at each switch (for MSE, `timestampOffset`, and a new init segment or `SourceBuffer.changeType`; for MoQ, another track; for WebRTC, a renegotiation or a simulcast layer).
 
-**Seeks** follow `Playhead`. `seek_time` picks the best allowed rendition available at t, else the allowed rendition whose recording starts soonest after t. `seek_rap` steps through the current rendition's RAPs, then reapplies the policy at the new position. `seek_oldest` and `seek_newest` use the oldest or newest time of any allowed rendition, at the best rendition there.
+**Seeks** follow `Playhead`. `seek_time` picks the best allowed alternate available at t, else the allowed alternate whose recording starts soonest after t. `seek_rap` steps through the current alternate's RAPs, then reapplies the policy at the new position. `seek_oldest` and `seek_newest` use the oldest or newest time of any allowed alternate, at the best alternate there.
 
-**Epochs.** Epoch numbers are counted per log (§8), so they are not comparable across logs. With motion gating, HD may be off while the clock steps back by less than the time it was off: SD starts a new epoch, but HD's next `t_key` is still later than its last, so HD does not. Cross-log matching therefore uses wall time and rank: of the spans covering T, the latest in one log matches the latest in the other, the second-latest matches the second-latest, and so on. If the target has fewer spans covering T than the current log does, the time is ambiguous, and the playhead does not switch there. It stays on the current rendition, or for a forced switch it waits for the next time with an unambiguous match. A cross-log ordering in the format would remove the ambiguity; see §12.
+**Epochs.** Epoch numbers are counted per log (§8), so they are not comparable across logs. With motion gating, HD may be off while the clock steps back by less than the time it was off: SD starts a new epoch, but HD's next `t_key` is still later than its last, so HD does not. Cross-log matching therefore uses wall time and rank: of the spans covering T, the latest in one log matches the latest in the other, the second-latest matches the second-latest, and so on. If the target has fewer spans covering T than the current log does, the time is ambiguous, and the playhead does not switch there. It stays on the current alternate, or for a forced switch it waits for the next time with an unambiguous match. A cross-log ordering in the format would remove the ambiguity; see §12.
 
-**Tests (written before the implementation).** All on `SimDev` with two video tiers (different resolutions, timebases and GOPs, both with `SEEK_P`) and audio, checked against an oracle that computes, from whole-log reads, the wall-time coverage of each rendition and the expected output frame by frame:
+**Tests (written before the implementation).** All on `SimDev` with two video tiers (different resolutions, timebases and GOPs, both with `SEEK_P`) and audio, checked against an oracle that computes, from whole-log reads, the wall-time coverage of each alternate and the expected output frame by frame:
 
-1. **Continuity**: over randomized gap patterns in HD (motion on and off at random times), the displayed frames (not `lead_in`) are strictly increasing in `t_key`, with no wall time skipped while some allowed rendition covers it, and every frame is genuinely recorded.
+1. **Continuity**: over randomized gap patterns in HD (motion on and off at random times), the displayed frames (not `lead_in`) are strictly increasing in `t_key`, with no wall time skipped while some allowed alternate covers it, and every frame is genuinely recorded.
 2. **Preference**: under `Auto`, HD is played wherever it is available, except within one RAP interval after HD resumes (the wait for an up-switch).
 3. **Up-switch**: at an HD RAP, with no `lead_in`, and `switched` set on exactly that frame.
 4. **Forced down-switch**: at an HD gap, the SD frames before T are `lead_in` and start at a decodable SD RAP; the first displayed SD frame is the first after the last HD frame.
@@ -516,8 +532,8 @@ while let Some(f) = v.next(&logs) {
 ### Seek to time t
 
 1. Find the epoch spans covering `t`; in each, binary-search the last segment with `t_first ≤ t`.
-2. Use the summary (or a scan) to find the last RAP for the stream in that epoch with `t_key ≤ t`; walk back through earlier segments of the span until one qualifies. Each step is one 4 KiB summary read, and RAPs are dense (≥ 1 per GOP, `SEEK_P` about every 1 s), so the walk is short. Header `last_rap`/`last_kf` pointers could make it O(1); they are not needed yet.
-3. For a `SEEK_P`, the decoder also needs the stream's nearest preceding `KEY` (`key_for`).
+2. Use the summary (or a scan) to find the last RAP for the track in that epoch with `t_key ≤ t`; walk back through earlier segments of the span until one qualifies. Each step is one 4 KiB summary read, and RAPs are dense (≥ 1 per GOP, `SEEK_P` about every 1 s), so the walk is short. Header `last_rap`/`last_kf` pointers could make it O(1); they are not needed yet.
+3. For a `SEEK_P`, the decoder also needs the track's nearest preceding `KEY` (`key_for`).
 4. Decode `KEY`, then `SEEK_P`, then forward.
 
 Cost: a few reads, and at most about 1 s of decoding regardless of GOP length.
@@ -605,7 +621,7 @@ Optional fault modes:
 ### Test strategy
 
 1. **Unit and round-trip tests** of every struct, plus fuzzing of the decoders (`cargo-fuzz`). Decoders must never panic on arbitrary bytes.
-2. **Property tests** (`proptest`): generate random workloads (streams, frame sizes, ftypes, clock behavior, commit points), crash at random points with random persistence, mount, and check I1–I6. Also check I7 on clean runs.
+2. **Property tests** (`proptest`): generate random workloads (tracks, frame sizes, ftypes, clock behavior, commit points), crash at random points with random persistence, mount, and check I1–I6. Also check I7 on clean runs.
 3. **Deterministic, seeded simulation**: long runs over many laps (small `S` and small logs), with crashes after every N writes.
 4. **Real device**: run the cli against an image file, then against the test card (`/dev/rdisk4` on macOS, `/dev/mmcblkN` on Linux).
 5. **Later**: a relay-controlled power-cut rig on Linux to validate the card's sudden-power-off claims.
@@ -635,12 +651,12 @@ Optional fault modes:
   - **Cross-log time ordering**: epochs don't match across logs, so wall time is ambiguous at times one log saw a clock step and another didn't. One fix is a volume-wide commit sequence in each segment header, so a frame's place in the volume's write order is known across logs. This is a format change; is it worth it, or is "don't switch at ambiguous times" enough?
   - **`max_gap`**: 2 s is a guess. It must be larger than the longest normal frame interval (low-fps static scenes) and smaller than the shortest motion-gated gap.
   - **Motion-gated recording** in `cromo record`: write HD only during motion. Each HD run must start on a keyframe: request an IDR from the encoder, or keep a pre-roll buffer of HD from the last keyframe so the start of the motion isn't lost. How the target encoders report motion and accept keyframe requests is still to find out.
-  - **Same camera**: `auto` assumes all video streams on the volume show the same scene. A multi-camera volume would need a rendition group in `INFO`.
+  - **Same camera**: `auto` assumes all video tracks on the volume show the same scene. A multi-camera volume would need an alternate-group id (MoQ `altGroup`) in `TRACK_INFO`.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.
 - **Growing a multi-card volume** (§15): adding a member needs every existing superblock to learn the new member table, but superblocks are written only by `mkfs`. Options: a new superblock generation written by an explicit offline `cromo add-member` (two copies per card, one at a time, so a crash leaves a valid one), or members that discover each other from headers alone.
 - **`cromod` readers**: playback opens the volume read-only beside the daemon. If that is too much privilege for a web server, a read API on a second socket (`/run/cromo/NAME.read.sock`) could serve frames instead.
-- **Open AUs with a separate audio log** (§4): three logs means three open AUs. Measure on the test card whether its FTL keeps internal WAF near 1 with three interleaved sequential streams (soak with `sub`, `main`, `audio` and compare the card's wear counter per TB written against the two-log soak).
+- **Open AUs with a separate audio log** (§4): three logs means three open AUs. Measure on the test card whether its FTL keeps internal WAF near 1 with three interleaved sequential tracks (soak with `sub`, `main`, `audio` and compare the card's wear counter per TB written against the two-log soak).
 - **v2**: protected/event clips (copy to a separate log), encryption (designed in §13; milestone M5), pooled logs with guaranteed retention (designed in §14), FEC parity segments, kernel module.
 
 ## 13. Encryption *(v2)*
@@ -678,13 +694,13 @@ Padding frame sizes would hide activity at a bandwidth cost; it's left out of v2
   The new `WRAP` after a resume is what makes this safe. Recovery resumes at the end of valid data in the head segment, so records lost in a crash are written again with the same `seg_seq` and `rec_idx` but different contents (§7.2). The nonce `(log_id, seg_seq, rec_idx)` considered earlier would repeat under the old key, which breaks GCM: it exposes both plaintexts and allows forged tags. The valid bytes that a resume writes again are identical ciphertext, so they don't count as reuse.
 - **Associated data:**
   - from the volume and log: `vol_uuid`, `log_id`;
-  - from the record header: `stream_id`, `ftype`, `pts`, `dts_delta`, `t_key`, `total_len`, `CLOCK_DISCONT`.
+  - from the record header: `track_id`, `ftype`, `pts`, `dts_delta`, `t_key`, `total_len`, `CLOCK_DISCONT`.
 
-  A frame can't be moved to another time, stream or log, or have its type changed, without the tag failing. Fragment fields (`len`, `flags` other than `CLOCK_DISCONT`, chain CRCs) are excluded, since they differ between an AU's fragments.
+  A frame can't be moved to another time, track or log, or have its type changed, without the tag failing. Fragment fields (`len`, `flags` other than `CLOCK_DISCONT`, chain CRCs) are excluded, since they differ between an AU's fragments.
 - **HPKE** (RFC 9180): base mode, `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-128-GCM`. The HPKE `info` is `"cromofs-v2-wrap"`, then `vol_uuid`, `log_id`, `seg_seq` and the `WRAP` record's `rec_idx`. A wrapped key therefore opens only at its own place on the card.
 
   P-256 and AES-GCM were chosen because browsers implement them natively in WebCrypto (ECDH P-256, HKDF and AES-GCM in every engine). Camera SoCs with ARMv8 crypto instructions run AES-GCM at far more than the card's write rate.
-- **Cost.** 16 B per frame: about 1.7 KB/s for two 30 fps video streams plus AAC, or 0.1% at 16 Mb/s. Also one `WRAP` record (about 170 B for one viewer) and one ECDH per viewer per segment, every ~2 s at 16 Mb/s.
+- **Cost.** 16 B per frame: about 1.7 KB/s for two 30 fps video tracks plus AAC, or 0.1% at 16 Mb/s. Also one `WRAP` record (about 170 B for one viewer) and one ECDH per viewer per segment, every ~2 s at 16 Mb/s.
 
 Audio stays in its own log with its own keys, so it is still stored once and mixed in at playback, whichever resolution is playing.
 
@@ -869,7 +885,7 @@ A separate process, one per volume (`cromo-sync@NAME`), next to `cromod` (§5):
   | Class (default order) | What | Why |
   |---|---|---|
   | 1 | `audio`, `sub` | small (~1 Mb/s), complete coverage |
-  | 2 | meta streams (§5 `cvmeta`) | tiny, searchable in the cloud |
+  | 2 | meta tracks (§5 `cvmeta`) | tiny, searchable in the cloud |
   | 3 | `main` near events | segments overlapping event windows (from CV metadata or motion, with pre/post roll) |
   | 4 | the rest of `main` | best effort |
 

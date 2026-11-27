@@ -4,14 +4,14 @@
 //! encoder's TS output) on stdin or a file/FIFO. Video elementary streams
 //! go to their logs, AAC to the audio log; timestamps are the encoder's.
 //!
-//! Wall time: one anchor `(dts, system clock)` shared by every stream, so
+//! Wall time: one anchor `(dts, system clock)` shared by every track, so
 //! frame times follow the encoder clock (smooth, A/V-consistent) and track
 //! the system clock: when arrival drifts more than `RESYNC` from the
 //! prediction (a clock step, a stalled encoder), the anchor resets. A step
 //! back then shows up as a new clock epoch (§8).
 //!
 //! Frames pass through a short reorder buffer before being appended: the TS
-//! muxer interleaves streams only roughly, and within a log wall time must
+//! muxer interleaves tracks only roughly, and within a log wall time must
 //! not go backwards.
 //!
 //! Metrics: every `--stats-secs`, one line on stderr and (optionally) one
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use crate::timefmt;
 use anyhow::{Context, Result, bail};
-use cromo::format::{FType, StreamInfo, StreamKind};
+use cromo::format::{FType, TrackInfo, TrackKind};
 use cromo::{BlockDev, FileDev, Frame, Recorder, Volume, WriterConfig};
 use cromo_media::adts::{self, AdtsConfig};
 use cromo_media::h26x::{self, Codec, ParamSets};
@@ -45,7 +45,7 @@ const REORDER_NS: i64 = 1_500_000_000;
 pub struct RecordArgs<'a> {
     pub target: &'a Path,
     pub input: Option<&'a Path>,
-    /// (log, stream) per video ES, in PMT order.
+    /// (log, track) per video ES, in PMT order.
     pub video: Vec<(u16, u8)>,
     pub audio: Option<(u16, u8)>,
     pub commit_ms: u64,
@@ -141,7 +141,7 @@ struct Held {
     wall: i64,
     seq: u64,
     log: u16,
-    stream: u8,
+    track: u8,
     ftype: FType,
     pts: i64,
     dts: i64,
@@ -166,13 +166,13 @@ impl Ord for Held {
 }
 
 // ---------------------------------------------------------------------------
-// Streams
+// Tracks
 // ---------------------------------------------------------------------------
 
 struct VideoState {
     codec: Codec,
     log: u16,
-    stream: u8,
+    track: u8,
     ps: ParamSets,
     started: bool,
     frames: u64,
@@ -182,7 +182,7 @@ struct VideoState {
 
 struct AudioState {
     log: u16,
-    stream: u8,
+    track: u8,
     cfg: Option<AdtsConfig>,
     /// Next expected pts in samples (keeps frames contiguous across PES rounding).
     next: Option<i64>,
@@ -237,8 +237,8 @@ impl<D: BlockDev> Rec<D> {
         if v.ps.update(&au.param_sets) && v.ps.complete(v.codec) {
             match h26x::decoder_config(v.codec, &v.ps) {
                 Ok((config, sps)) => {
-                    let info = StreamInfo {
-                        kind: StreamKind::Video,
+                    let info = TrackInfo {
+                        kind: TrackKind::Video,
                         codec: v.codec.fourcc(),
                         timebase_num: 1,
                         timebase_den: TB90 as u32,
@@ -248,7 +248,7 @@ impl<D: BlockDev> Rec<D> {
                         channels: 0,
                         extradata: config,
                     };
-                    self.rec.set_stream(v.log, v.stream, info)?;
+                    self.rec.set_track(v.log, v.track, info)?;
                 }
                 Err(e) => eprintln!("warning: video {}: bad parameter sets: {e}", p.es.index),
             }
@@ -260,10 +260,10 @@ impl<D: BlockDev> Rec<D> {
         }
         v.frames += 1;
         v.keys += au.key as u64;
-        let (log, stream) = (v.log, v.stream);
+        let (log, track) = (v.log, v.track);
         let ftype = if au.key { FType::Key } else { FType::Other };
         self.seq += 1;
-        let h = Held { wall, seq: self.seq, log, stream, ftype, pts: p.pts, dts: p.dts, data: au.sample };
+        let h = Held { wall, seq: self.seq, log, track, ftype, pts: p.pts, dts: p.dts, data: au.sample };
         self.hold(h);
         Ok(())
     }
@@ -282,11 +282,11 @@ impl<D: BlockDev> Rec<D> {
         };
         if a.cfg != Some(cfg) {
             let sr = cfg.sample_rate();
-            self.rec.set_stream(
+            self.rec.set_track(
                 a.log,
-                a.stream,
-                StreamInfo {
-                    kind: StreamKind::Audio,
+                a.track,
+                TrackInfo {
+                    kind: TrackKind::Audio,
                     codec: *b"mp4a",
                     timebase_num: 1,
                     timebase_den: sr,
@@ -303,7 +303,7 @@ impl<D: BlockDev> Rec<D> {
         let sr = cfg.sample_rate() as i64;
         let n = adts::FRAME_SAMPLES as i64;
         let base = p.pts * sr / TB90;
-        let (log, stream) = (a.log, a.stream);
+        let (log, track) = (a.log, a.track);
         let mut held = Vec::with_capacity(frames.len());
         for (k, f) in frames.iter().enumerate() {
             let mut pts = base + k as i64 * n;
@@ -321,7 +321,7 @@ impl<D: BlockDev> Rec<D> {
                 wall: w,
                 seq: self.seq,
                 log,
-                stream,
+                track,
                 ftype: FType::Other,
                 pts,
                 dts: pts,
@@ -349,7 +349,7 @@ impl<D: BlockDev> Rec<D> {
                 h.wall
             };
             *last = wall;
-            let f = Frame { stream_id: h.stream, ftype: h.ftype, pts: h.pts, dts: h.dts, wall_ns: wall, data: &h.data };
+            let f = Frame { track_id: h.track, ftype: h.ftype, pts: h.pts, dts: h.dts, wall_ns: wall, data: &h.data };
             self.rec.append(h.log, &f)?;
             // DESIGN §0: commit every T, plus early after each keyframe.
             self.want_commit |= h.ftype == FType::Key;
@@ -442,7 +442,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
         newest: i64::MIN,
         last_wall: vec![i64::MIN; nlogs],
         video: Vec::new(),
-        audio: a.audio.map(|(log, stream)| AudioState { log, stream, cfg: None, next: None, frames: 0 }),
+        audio: a.audio.map(|(log, track)| AudioState { log, track, cfg: None, next: None, frames: 0 }),
         cnt: Counters::default(),
         commit_ns: a.commit_ms as i64 * 1_000_000,
         last_commit: i64::MIN,
@@ -455,7 +455,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
     let mut health = HealthPoll::new(a.target, a.health_secs);
     let mut last_bytes = 0u64;
     let mut input_bytes = 0u64;
-    let mut known_streams = 0;
+    let mut known_tracks = 0;
     eprintln!(
         "recording to {} ({}), commit every {} ms",
         a.target.display(),
@@ -480,9 +480,9 @@ pub fn record(a: RecordArgs) -> Result<()> {
             input_bytes += c.len() as u64;
             let arrival = now_ns();
             let pes = demux.push(&c);
-            if demux.streams().len() != known_streams {
-                known_streams = demux.streams().len();
-                setup_streams(&mut r, &demux, &a)?;
+            if demux.streams().len() != known_tracks {
+                known_tracks = demux.streams().len();
+                setup_tracks(&mut r, &demux, &a)?;
             }
             for p in pes {
                 r.pes(p, arrival)?;
@@ -513,12 +513,12 @@ pub fn record(a: RecordArgs) -> Result<()> {
     report(&r, &rep, &mut last_bytes, &mut stats_out);
     for v in r.video.iter().flatten() {
         eprintln!(
-            "  video → log {} stream {}: {} frames, {} keyframes, {} skipped before the first keyframe",
-            v.log, v.stream, v.frames, v.keys, v.skipped
+            "  video → log {} track {}: {} frames, {} keyframes, {} skipped before the first keyframe",
+            v.log, v.track, v.frames, v.keys, v.skipped
         );
     }
     if let Some(au) = &r.audio {
-        eprintln!("  audio → log {} stream {}: {} frames", au.log, au.stream, au.frames);
+        eprintln!("  audio → log {} track {}: {} frames", au.log, au.track, au.frames);
     }
     eprintln!(
         "  {} .. {}; TS resyncs {}, PES dropped {}",
@@ -635,17 +635,17 @@ fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &m
     *last_bytes = st.write_bytes;
 }
 
-fn setup_streams<D: BlockDev>(r: &mut Rec<D>, d: &Demuxer, a: &RecordArgs) -> Result<()> {
+fn setup_tracks<D: BlockDev>(r: &mut Rec<D>, d: &Demuxer, a: &RecordArgs) -> Result<()> {
     let videos: Vec<_> = d.streams().iter().filter(|s| s.kind.is_video()).collect();
     r.video = videos
         .iter()
         .map(|es| {
-            let (log, stream) = *a.video.get(es.index)?;
+            let (log, track) = *a.video.get(es.index)?;
             let codec = if es.kind == EsKind::H265 { Codec::H265 } else { Codec::H264 };
             Some(VideoState {
                 codec,
                 log,
-                stream,
+                track,
                 ps: ParamSets::default(),
                 started: false,
                 frames: 0,
@@ -657,8 +657,8 @@ fn setup_streams<D: BlockDev>(r: &mut Rec<D>, d: &Demuxer, a: &RecordArgs) -> Re
     for (es, v) in videos.iter().zip(&r.video) {
         match v {
             Some(v) => eprintln!(
-                "  input video {} ({:?}, pid {}) → log {} stream {}",
-                es.index, es.kind, es.pid, v.log, v.stream
+                "  input video {} ({:?}, pid {}) → log {} track {}",
+                es.index, es.kind, es.pid, v.log, v.track
             ),
             None => eprintln!(
                 "  input video {} ({:?}, pid {}): not recorded (no --video for it)",
@@ -667,7 +667,7 @@ fn setup_streams<D: BlockDev>(r: &mut Rec<D>, d: &Demuxer, a: &RecordArgs) -> Re
         }
     }
     if let (Some(au), Some(es)) = (&r.audio, d.streams().iter().find(|s| s.kind == EsKind::Aac)) {
-        eprintln!("  input audio ({:?}, pid {}) → log {} stream {}", es.kind, es.pid, au.log, au.stream);
+        eprintln!("  input audio ({:?}, pid {}) → log {} track {}", es.kind, es.pid, au.log, au.track);
     }
     Ok(())
 }

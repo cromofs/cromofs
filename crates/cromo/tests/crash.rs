@@ -1,6 +1,6 @@
 //! Crash-consistency tests (DESIGN.md §1 invariants, §11 test strategy).
 //!
-//! A random workload of appends, commits, stream changes, clean reopens and
+//! A random workload of appends, commits, track changes, clean reopens and
 //! crashes runs against `SimDev`. After every crash the log contents must
 //! satisfy:
 //!   I1  every committed frame not yet reclaimed by the ring is present;
@@ -13,7 +13,7 @@
 
 mod common;
 
-use cromo::format::{FType, StreamInfo, StreamKind};
+use cromo::format::{FType, TrackInfo, TrackKind};
 use cromo::sim::{CrashOpts, SimDev};
 use cromo::{Frame, MkfsOptions, Recorder, Volume, WriterConfig, mkfs, read_log};
 use rand::rngs::StdRng;
@@ -49,7 +49,7 @@ fn payload(id: u64, len: usize) -> Vec<u8> {
 #[derive(Debug, Clone, PartialEq)]
 struct Desc {
     id: u64,
-    stream_id: u8,
+    track_id: u8,
     ftype: FType,
     pts: i64,
     dts: i64,
@@ -85,9 +85,9 @@ fn track(m: &mut Model, r: &Recorder<&SimDev>, log: usize, nsegs: u32) {
     m.last_idx = Some(cur);
 }
 
-fn info(v: u8) -> StreamInfo {
-    StreamInfo {
-        kind: StreamKind::Video,
+fn info(v: u8) -> TrackInfo {
+    TrackInfo {
+        kind: TrackKind::Video,
         codec: *b"avc1",
         timebase_num: 1,
         timebase_den: 90_000,
@@ -139,8 +139,8 @@ fn verify(dev: &SimDev, models: &mut [Model], clean: bool, ctx: &str) {
             });
             let d = &m.history[pos];
             assert_eq!(
-                (f.stream_id, f.ftype, f.pts, f.dts, &f.data),
-                (d.stream_id, d.ftype, d.pts, d.dts, &payload(d.id, d.len)),
+                (f.track_id, f.ftype, f.pts, f.dts, &f.data),
+                (d.track_id, d.ftype, d.pts, d.dts, &payload(d.id, d.len)),
                 "{ctx}: log {log}: frame {id} content"
             );
             idxs.push(pos);
@@ -212,7 +212,7 @@ fn run(seed: u64, steps: usize, dev_segs: u64) {
     let mut pts: i64 = 0;
     let mut rec = Some(open(&dev));
     let mut info_ver = 0u8;
-    rec.as_mut().unwrap().set_stream(0, 0, info(info_ver)).unwrap();
+    rec.as_mut().unwrap().set_track(0, 0, info(info_ver)).unwrap();
 
     // Crash: drop the recorder without committing, persist a random subset of
     // pending writes, verify, reopen.
@@ -258,12 +258,12 @@ fn run(seed: u64, steps: usize, dev_segs: u64) {
             let id = next_id;
             next_id += 1;
             let data = payload(id, len);
-            let f = Frame { stream_id: rng.random_range(0..3), ftype, pts, dts, wall_ns: wall, data: &data };
+            let f = Frame { track_id: rng.random_range(0..3), ftype, pts, dts, wall_ns: wall, data: &data };
             let rr = rec.as_mut().unwrap().append(log as u16, &f).unwrap();
             track(&mut models[log], rec.as_ref().unwrap(), log, nsegs);
             models[log].history.push(Desc {
                 id,
-                stream_id: f.stream_id,
+                track_id: f.track_id,
                 ftype,
                 pts,
                 dts,
@@ -284,7 +284,7 @@ fn run(seed: u64, steps: usize, dev_segs: u64) {
             }
         } else if r < 0.87 {
             info_ver = info_ver.wrapping_add(1);
-            rec.as_mut().unwrap().set_stream(0, 0, info(info_ver)).unwrap();
+            rec.as_mut().unwrap().set_track(0, 0, info(info_ver)).unwrap();
             track(&mut models[0], rec.as_ref().unwrap(), 0, nsegs);
         } else if r < 0.94 {
             if armed {
@@ -344,17 +344,17 @@ fn random_workloads_with_directories_survive_crashes() {
 }
 
 #[test]
-fn streams_recovered_after_reopen() {
+fn tracks_recovered_after_reopen() {
     let dev = SimDev::new(22 * SEG as u64);
     mkfs(&dev, &MkfsOptions { seg_size: SEG, ..MkfsOptions::new([2; 16], 0) }).unwrap();
     let mut r = open(&dev);
-    r.set_stream(1, 2, info(7)).unwrap();
+    r.set_track(1, 2, info(7)).unwrap();
     let data = payload(1, 100);
-    r.append(1, &Frame { stream_id: 2, ftype: FType::Key, pts: 0, dts: 0, wall_ns: 1, data: &data }).unwrap();
+    r.append(1, &Frame { track_id: 2, ftype: FType::Key, pts: 0, dts: 0, wall_ns: 1, data: &data }).unwrap();
     r.commit().unwrap();
     drop(r);
     let r = open(&dev);
-    assert_eq!(r.streams(1).get(2), Some(&Some(info(7))));
+    assert_eq!(r.tracks(1).get(2), Some(&Some(info(7))));
 }
 
 #[test]
@@ -369,7 +369,7 @@ fn clock_epochs_recovered() {
             wall -= 3_600_000_000_000; // clock steps back an hour
         }
         wall += 33_000_000;
-        r.append(0, &Frame { stream_id: 0, ftype: FType::Other, pts: i, dts: i, wall_ns: wall, data: &d }).unwrap();
+        r.append(0, &Frame { track_id: 0, ftype: FType::Other, pts: i, dts: i, wall_ns: wall, data: &d }).unwrap();
     }
     r.commit().unwrap();
     let epoch = r.position(0).unwrap().epoch;
@@ -385,11 +385,11 @@ fn host_waf_is_near_one() {
     let dev = SimDev::new(40 * seg as u64);
     mkfs(&dev, &MkfsOptions { seg_size: seg, logs: vec![("x".into(), 1)], ..MkfsOptions::new([4; 16], 0) }).unwrap();
     let mut r = Recorder::open(Volume::open(&dev).unwrap(), WriterConfig::default()).unwrap();
-    r.set_stream(0, 0, info(0)).unwrap();
+    r.set_track(0, 0, info(0)).unwrap();
     let d = payload(1, 4000);
     for i in 0..30 * 300 {
         let f = Frame {
-            stream_id: 0,
+            track_id: 0,
             ftype: if i % 30 == 0 { FType::SeekP } else { FType::Other },
             pts: i,
             dts: i,
@@ -417,13 +417,13 @@ fn write_protect_makes_recorder_read_only() {
     let d = payload(1, 100);
     // The first device write (the segment header barrier, at the first
     // append) or the commit reports it.
-    let res = r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: 0, dts: 0, wall_ns: 1, data: &d });
+    let res = r.append(0, &Frame { track_id: 0, ftype: FType::Key, pts: 0, dts: 0, wall_ns: 1, data: &d });
     let res = res.and_then(|_| r.commit());
     assert!(matches!(res, Err(cromo::Error::WriteProtected)), "{res:?}");
     assert!(r.is_read_only());
     assert!(matches!(r.commit(), Err(cromo::Error::WriteProtected)));
     assert!(matches!(
-        r.append(0, &Frame { stream_id: 0, ftype: FType::Key, pts: 1, dts: 1, wall_ns: 2, data: &d }),
+        r.append(0, &Frame { track_id: 0, ftype: FType::Key, pts: 1, dts: 1, wall_ns: 2, data: &d }),
         Err(cromo::Error::WriteProtected)
     ));
 }
@@ -440,7 +440,7 @@ fn write_errors_abandon_segment_and_continue() {
     let mut r = open(&dev);
     let d = payload(1, 3000);
     for i in 0..100 {
-        r.append(0, &Frame { stream_id: 0, ftype: FType::Other, pts: i, dts: i, wall_ns: i, data: &d }).unwrap();
+        r.append(0, &Frame { track_id: 0, ftype: FType::Other, pts: i, dts: i, wall_ns: i, data: &d }).unwrap();
     }
     r.commit().unwrap();
     assert_eq!(r.stats(0).abandoned_segments, 1);
@@ -466,7 +466,7 @@ fn stale_records_after_resume_are_not_resurrected() {
         let d = frame(id);
         r.append(
             0,
-            &Frame { stream_id: 0, ftype: FType::Other, pts: id as i64, dts: id as i64, wall_ns: id as i64, data: &d },
+            &Frame { track_id: 0, ftype: FType::Other, pts: id as i64, dts: id as i64, wall_ns: id as i64, data: &d },
         )
         .unwrap();
     };

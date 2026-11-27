@@ -9,7 +9,7 @@ use cromo::{BlockDev, Dir, LogReader, Pos, Rap, Volume, live_segments, read_log,
 #[derive(Debug, Clone, Copy)]
 pub struct RawRec {
     pub pos: Pos,
-    pub stream_id: u8,
+    pub track_id: u8,
     pub ftype: FType,
     pub pts: i64,
     pub t_key: i64,
@@ -32,7 +32,7 @@ pub fn raw_records<D: BlockDev>(vol: &Volume<D>, log: u16) -> Vec<RawRec> {
             prev = h.t_key;
             out.push(RawRec {
                 pos: Pos { seg_seq: hdr.seg_seq, seg_idx: idx, offset: r.offset },
-                stream_id: h.stream_id,
+                track_id: h.track_id,
                 ftype: h.ftype,
                 pts: h.pts,
                 t_key: h.t_key,
@@ -45,7 +45,7 @@ pub fn raw_records<D: BlockDev>(vol: &Volume<D>, log: u16) -> Vec<RawRec> {
 }
 
 fn to_rap(r: &RawRec) -> Rap {
-    Rap { pos: r.pos, stream_id: r.stream_id, ftype: r.ftype, pts: r.pts, t_key: r.t_key, epoch: r.epoch }
+    Rap { pos: r.pos, track_id: r.track_id, ftype: r.ftype, pts: r.pts, t_key: r.t_key, epoch: r.epoch }
 }
 
 /// Expected epoch spans: (epoch, t_start, t_end) over timed records.
@@ -60,8 +60,8 @@ pub fn expected_spans(recs: &[RawRec]) -> Vec<(u32, i64, i64)> {
     v
 }
 
-pub fn expected_find(recs: &[RawRec], spans: &[(u32, i64, i64)], stream: u8, t: i64) -> Vec<Rap> {
-    let raps: Vec<&RawRec> = recs.iter().filter(|r| r.start && r.ftype.is_rap() && r.stream_id == stream).collect();
+pub fn expected_find(recs: &[RawRec], spans: &[(u32, i64, i64)], track: u8, t: i64) -> Vec<Rap> {
+    let raps: Vec<&RawRec> = recs.iter().filter(|r| r.start && r.ftype.is_rap() && r.track_id == track).collect();
     spans
         .iter()
         .filter(|s| (s.1..=s.2).contains(&t))
@@ -75,7 +75,7 @@ pub fn expected_find(recs: &[RawRec], spans: &[(u32, i64, i64)], stream: u8, t: 
         .collect()
 }
 
-/// How many time probes and RAP decode checks to run per stream.
+/// How many time probes and RAP decode checks to run per track.
 #[derive(Clone, Copy)]
 pub struct Budget {
     pub probes: usize,
@@ -86,7 +86,7 @@ pub const FULL: Budget = Budget { probes: 400, decodes: 50 };
 pub const LIGHT: Budget = Budget { probes: 12, decodes: 3 };
 
 /// Check the index-based reader against the oracle. `extra_t` adds probe times.
-pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, streams: &[u8], extra_t: &[i64], b: Budget, ctx: &str) {
+pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, tracks: &[u8], extra_t: &[i64], b: Budget, ctx: &str) {
     let recs = raw_records(vol, log);
     let rd = LogReader::open(vol, log).unwrap();
     let ix = rd.index();
@@ -121,7 +121,7 @@ pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, streams: &[u8], extr
     // Keep the check affordable on long logs.
     let stride = (ts.len() / b.probes).max(1);
     let frames = read_log(vol, log).unwrap().frames;
-    for &s in streams {
+    for &s in tracks {
         for &t in ts.iter().step_by(stride) {
             let (g, w) = (rd.find_time(s, t), expected_find(&recs, &spans, s, t));
             if g != w {
@@ -136,19 +136,19 @@ pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, streams: &[u8], extr
                     }
                 }
             }
-            assert_eq!(g, w, "{ctx}: find_time(stream {s}, t {t})");
+            assert_eq!(g, w, "{ctx}: find_time(track {s}, t {t})");
         }
 
         // RAP iteration in both directions over the whole log.
         let all: Vec<Rap> =
-            recs.iter().filter(|r| r.start && r.ftype.is_rap() && r.stream_id == s).map(to_rap).collect();
+            recs.iter().filter(|r| r.start && r.ftype.is_rap() && r.track_id == s).map(to_rap).collect();
         let origin = Pos { seg_seq: 0, seg_idx: 0, offset: 0 };
         let fwd: Vec<Rap> = rd.raps(s, origin, Dir::Forward, true).collect();
-        assert_eq!(fwd, all, "{ctx}: raps forward, stream {s}");
+        assert_eq!(fwd, all, "{ctx}: raps forward, track {s}");
         let end = Pos { seg_seq: u64::MAX, seg_idx: 0, offset: 0 };
         let mut back: Vec<Rap> = rd.raps(s, end, Dir::Backward, true).collect();
         back.reverse();
-        assert_eq!(back, all, "{ctx}: raps backward, stream {s}");
+        assert_eq!(back, all, "{ctx}: raps backward, track {s}");
         // From a RAP, exclusive.
         if let Some(mid) = all.get(all.len() / 2) {
             let after: Vec<Rap> = rd.raps_forward(s, mid.pos).collect();
@@ -174,7 +174,7 @@ pub fn check_reader<D: BlockDev>(vol: &Volume<D>, log: u16, streams: &[u8], extr
             let got: Option<Vec<_>> = rd.decode_from(rap).map(|it| it.take(40).collect());
             let want = want.map(|w| {
                 let mut v: Vec<_> = if rap.ftype == FType::Key { vec![] } else { vec![w[0].clone()] };
-                v.extend(frames.iter().filter(|f| f.pos() >= rap.pos && f.stream_id == s).cloned());
+                v.extend(frames.iter().filter(|f| f.pos() >= rap.pos && f.track_id == s).cloned());
                 v.truncate(40);
                 v
             });

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::timefmt;
 use anyhow::{Context, Result, bail};
-use cromo::format::{FType, StreamInfo, StreamKind};
+use cromo::format::{FType, TrackInfo, TrackKind};
 use cromo::{EpochSpan, FileDev, Frame, LogReader, Logs, Playhead, Recorder, Volume, WriterConfig};
 use cromo_media::adts;
 use cromo_media::h26x::{self, Codec, ParamSets};
@@ -19,10 +19,10 @@ pub struct IngestArgs<'a> {
     pub codec: Option<Codec>,
     pub fps: f64,
     pub log: u16,
-    pub stream: u8,
+    pub track: u8,
     pub audio: Option<&'a Path>,
     pub audio_log: u16,
-    pub audio_stream: u8,
+    pub audio_track: u8,
     pub start_ns: Option<i64>,
     pub commit_ms: u64,
 }
@@ -35,10 +35,10 @@ pub fn codec_from_ext(p: &Path) -> Option<Codec> {
     }
 }
 
-fn video_info(codec: Codec, ps: &ParamSets) -> Result<StreamInfo> {
+fn video_info(codec: Codec, ps: &ParamSets) -> Result<TrackInfo> {
     let (config, sps) = h26x::decoder_config(codec, ps).context("building decoder config")?;
-    Ok(StreamInfo {
-        kind: StreamKind::Video,
+    Ok(TrackInfo {
+        kind: TrackKind::Video,
         codec: codec.fourcc(),
         timebase_num: 1,
         timebase_den: VIDEO_TB,
@@ -93,11 +93,11 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
     let dev = FileDev::open(a.target, true).with_context(|| format!("opening {}", a.target.display()))?;
     let mut rec = Recorder::open(Volume::open(dev)?, WriterConfig::default())?;
     if let Some(c) = acfg {
-        rec.set_stream(
+        rec.set_track(
             a.audio_log,
-            a.audio_stream,
-            StreamInfo {
-                kind: StreamKind::Audio,
+            a.audio_track,
+            TrackInfo {
+                kind: TrackKind::Audio,
                 codec: *b"mp4a",
                 timebase_num: 1,
                 timebase_den: c.sample_rate(),
@@ -119,7 +119,7 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
         let key = match ev {
             Ev::Video(i, au) => {
                 if ps.update(&au.param_sets) && ps.complete(codec) {
-                    rec.set_stream(a.log, a.stream, video_info(codec, &ps)?)?;
+                    rec.set_track(a.log, a.track, video_info(codec, &ps)?)?;
                 }
                 // Start at the first keyframe with complete parameter sets.
                 started |= au.key && ps.complete(codec);
@@ -131,7 +131,7 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
                 let ftype = if au.key { FType::Key } else { FType::Other };
                 rec.append(
                     a.log,
-                    &Frame { stream_id: a.stream, ftype, pts, dts: pts, wall_ns: *wall, data: &au.sample },
+                    &Frame { track_id: a.track, ftype, pts, dts: pts, wall_ns: *wall, data: &au.sample },
                 )?;
                 nvideo += 1;
                 nkeys += au.key as u64;
@@ -141,7 +141,7 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
                 let pts = *k as i64 * adts::FRAME_SAMPLES as i64;
                 rec.append(
                     a.audio_log,
-                    &Frame { stream_id: a.audio_stream, ftype: FType::Other, pts, dts: pts, wall_ns: *wall, data: f },
+                    &Frame { track_id: a.audio_track, ftype: FType::Other, pts, dts: pts, wall_ns: *wall, data: f },
                 )?;
                 false
             }
@@ -184,8 +184,8 @@ pub fn ls(target: &Path) -> Result<()> {
             l.nsegs,
             ix.entries.iter().filter(|e| !e.summary_usable).count()
         );
-        for (id, si) in rd.latest_streams() {
-            println!("  stream {id}: {}", describe(&si));
+        for (id, si) in rd.latest_tracks() {
+            println!("  track {id}: {}", describe(&si));
         }
         for s in &ix.spans {
             println!(
@@ -202,11 +202,11 @@ pub fn ls(target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn describe(si: &StreamInfo) -> String {
+fn describe(si: &TrackInfo) -> String {
     let c = String::from_utf8_lossy(&si.codec);
     match si.kind {
-        StreamKind::Video => format!("video {c} {}x{}", si.width, si.height),
-        StreamKind::Audio => format!("audio {c} {} Hz, {} ch", si.sample_rate, si.channels),
+        TrackKind::Video => format!("video {c} {}x{}", si.width, si.height),
+        TrackKind::Audio => format!("audio {c} {} Hz, {} ch", si.sample_rate, si.channels),
         _ => format!("{:?} {c}", si.kind),
     }
 }
@@ -218,7 +218,7 @@ fn describe(si: &StreamInfo) -> String {
 pub struct ExportArgs<'a> {
     pub target: &'a Path,
     pub log: u16,
-    pub stream: u8,
+    pub track: u8,
     pub at: &'a str,
     pub duration_ns: i64,
     pub epoch: Option<u32>,
@@ -276,9 +276,9 @@ pub fn export(a: ExportArgs) -> Result<()> {
     let rd = logs.get(a.log)?;
     let (span, t) = resolve_time(&rd.index().spans, a.at, a.epoch, a.duration_ns)?;
     let end = t + a.duration_ns;
-    let mut ph = Playhead::new(a.stream);
+    let mut ph = Playhead::new(a.track);
     if !ph.seek_time(rd, Some(span.epoch), t) {
-        bail!("no decodable video of stream {} at {}", a.stream, timefmt::format(t));
+        bail!("no decodable video of track {} at {}", a.track, timefmt::format(t));
     }
     let mut w = create(a.out)?;
     let mut buf = Vec::new();
@@ -288,7 +288,7 @@ pub fn export(a: ExportArgs) -> Result<()> {
         if f.epoch != span.epoch || (!p.lead_in && f.t_key >= end) {
             break;
         }
-        let si = ph.stream_info().context("video stream has no INFO record")?;
+        let si = ph.track_info().context("video track has no INFO record")?;
         let codec = Codec::from_fourcc(&si.codec)
             .with_context(|| format!("unsupported video codec {}", String::from_utf8_lossy(&si.codec)))?;
         buf.clear();
@@ -320,14 +320,14 @@ pub fn export(a: ExportArgs) -> Result<()> {
         );
     }
     let Some(audio_out) = a.audio_out else { return Ok(()) };
-    let (alog, astream) = match a.audio {
+    let (alog, atrack) = match a.audio {
         Some(x) => x,
-        None => logs.find_audio(a.log)?.context("no audio stream found (pass --audio LOG:STREAM)")?,
+        None => logs.find_audio(a.log)?.context("no audio track found (pass --audio LOG:TRACK)")?,
     };
     // Audio from the video's first displayed frame. Epochs are per log, so
     // another log's audio is taken from its latest epoch covering that time.
     let ard = logs.get(alog)?;
-    let mut ah = Playhead::new(astream);
+    let mut ah = Playhead::new(atrack);
     let mut w = create(audio_out)?;
     let mut n = 0u64;
     if ah.seek_time(ard, (alog == a.log).then_some(span.epoch), t_start) {
@@ -337,7 +337,7 @@ pub fn export(a: ExportArgs) -> Result<()> {
             if *epoch.get_or_insert(f.epoch) != f.epoch || f.t_key >= end {
                 break;
             }
-            let si = ah.stream_info().context("audio stream has no INFO record")?;
+            let si = ah.track_info().context("audio track has no INFO record")?;
             if &si.codec != b"mp4a" {
                 bail!("unsupported audio codec {}", String::from_utf8_lossy(&si.codec));
             }
@@ -348,7 +348,7 @@ pub fn export(a: ExportArgs) -> Result<()> {
         }
     }
     w.flush()?;
-    println!("wrote {}: {} audio frames (log {}, stream {})", audio_out.display(), n, alog, astream);
+    println!("wrote {}: {} audio frames (log {}, track {})", audio_out.display(), n, alog, atrack);
     Ok(())
 }
 

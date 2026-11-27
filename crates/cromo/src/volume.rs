@@ -49,7 +49,7 @@ pub struct MkfsOptions {
 
 impl MkfsOptions {
     /// Defaults from DESIGN.md §0/§4: 4 MiB segments, 4 KiB pad, log 0 =
-    /// sub-stream + audio (41%), log 1 = main (59%).
+    /// sub-track + audio (41%), log 1 = main (59%).
     pub fn new(vol_uuid: [u8; 16], created_ns: u64) -> Self {
         MkfsOptions {
             seg_size: 4 << 20,

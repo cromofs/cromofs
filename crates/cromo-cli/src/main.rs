@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use cromo::format::{FType, StreamInfo, StreamKind, Superblock};
+use cromo::format::{FType, Superblock, TrackInfo, TrackKind};
 use cromo::{
     BlockDev, FileDev, Frame, MkfsOptions, Recorder, SegProbe, Volume, WriterConfig, mkfs, plan, scan_segment,
 };
@@ -53,7 +53,7 @@ enum Cmd {
     },
     /// Show volume superblock and layout.
     Info { target: PathBuf },
-    /// Record a synthetic video stream (for testing the write path).
+    /// Record a synthetic video track (for testing the write path).
     Synth {
         target: PathBuf,
         #[arg(long, default_value_t = 1)]
@@ -88,7 +88,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         log: u16,
         #[arg(long, default_value_t = 0)]
-        stream: u8,
+        track: u8,
         /// AAC in ADTS framing.
         #[arg(long)]
         audio: Option<PathBuf>,
@@ -96,7 +96,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         audio_log: u16,
         #[arg(long, default_value_t = 1)]
-        audio_stream: u8,
+        audio_track: u8,
         /// Wall-clock time of the first frame (RFC 3339 or Unix seconds).
         /// Default: so that the recording ends now.
         #[arg(long)]
@@ -113,7 +113,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         log: u16,
         #[arg(long, default_value_t = 0)]
-        stream: u8,
+        track: u8,
         /// Start time: RFC 3339, Unix seconds, or relative to an epoch:
         /// `start`, `start+10`, `end-30`. Rounded down to a random-access point.
         #[arg(long, allow_hyphen_values = true)]
@@ -124,8 +124,8 @@ enum Cmd {
         /// Clock epoch (default: the latest one covering the time).
         #[arg(long)]
         epoch: Option<u32>,
-        /// Audio source as LOG:STREAM (default: auto-detect AAC).
-        #[arg(long, value_parser = parse_log_stream, requires = "audio_out")]
+        /// Audio source as LOG:TRACK (default: auto-detect AAC).
+        #[arg(long, value_parser = parse_log_track, requires = "audio_out")]
         audio: Option<(u16, u8)>,
         /// Video output (Annex B).
         #[arg(short, long)]
@@ -134,7 +134,7 @@ enum Cmd {
         #[arg(long)]
         audio_out: Option<PathBuf>,
     },
-    /// List logs: streams, clock epochs and their time ranges (builds the index).
+    /// List logs: tracks, clock epochs and their time ranges (builds the index).
     Ls { target: PathBuf },
     /// Card health: Micron CMD56 wear report (Linux, native SD slot, root).
     Health {
@@ -153,7 +153,7 @@ enum Cmd {
     /// Record a live MPEG-TS feed (stdin or --input): the minimal recorder daemon.
     ///
     /// E.g. `ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | cromo record /dev/sdX`.
-    /// Video streams map to --video LOG:STREAM in input order (default: the
+    /// Video tracks map to --video LOG:TRACK in input order (default: the
     /// first to log 1, the second to log 0); AAC to --audio (default 0:1).
     /// Stops at end of input or on SIGINT/SIGTERM, committing what it has.
     Record {
@@ -161,9 +161,9 @@ enum Cmd {
         /// TS file or FIFO (default: stdin).
         #[arg(long)]
         input: Option<PathBuf>,
-        #[arg(long = "video", value_parser = parse_log_stream)]
+        #[arg(long = "video", value_parser = parse_log_track)]
         video: Vec<(u16, u8)>,
-        #[arg(long, value_parser = parse_log_stream, conflicts_with = "no_audio")]
+        #[arg(long, value_parser = parse_log_track, conflicts_with = "no_audio")]
         audio: Option<(u16, u8)>,
         #[arg(long)]
         no_audio: bool,
@@ -212,7 +212,7 @@ fn main() -> Result<()> {
         Cmd::Info { target } => cmd_info(&target),
         Cmd::Synth { target, log, seconds, bitrate, fps, gop } => cmd_synth(&target, log, seconds, bitrate, fps, gop),
         Cmd::Dump { target, log, seg, limit } => cmd_dump(&target, log, seg, limit),
-        Cmd::Ingest { target, video, codec, fps, log, stream, audio, audio_log, audio_stream, start, commit_ms } => {
+        Cmd::Ingest { target, video, codec, fps, log, track, audio, audio_log, audio_track, start, commit_ms } => {
             let start_ns =
                 start.map(|s| timefmt::parse_abs(&s).with_context(|| format!("bad --start '{s}'"))).transpose()?;
             media::ingest(media::IngestArgs {
@@ -221,19 +221,19 @@ fn main() -> Result<()> {
                 codec,
                 fps,
                 log,
-                stream,
+                track,
                 audio: audio.as_deref(),
                 audio_log,
-                audio_stream,
+                audio_track,
                 start_ns,
                 commit_ms,
             })
         }
-        Cmd::Export { target, log, stream, at, duration, epoch, audio, out, audio_out } => {
+        Cmd::Export { target, log, track, at, duration, epoch, audio, out, audio_out } => {
             media::export(media::ExportArgs {
                 target: &target,
                 log,
-                stream,
+                track,
                 at: &at,
                 duration_ns: (duration * 1e9) as i64,
                 epoch,
@@ -408,7 +408,7 @@ fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<(
                 let h = &r.hdr;
                 println!(
                     "  @{:<9} #{:<6} s{:<3} {:<6?} len {:<8} pts {:<12} t_key {} flags {:#x}",
-                    r.offset, h.rec_idx, h.stream_id, h.ftype, h.len, h.pts, h.t_key, h.flags
+                    r.offset, h.rec_idx, h.track_id, h.ftype, h.len, h.pts, h.t_key, h.flags
                 );
             }
             if scan.records.len() > limit {
@@ -436,11 +436,11 @@ fn cmd_synth(target: &Path, log: u16, seconds: u64, bitrate: u64, fps: u64, gop:
     let dev = FileDev::open(target, true).with_context(|| format!("opening {}", target.display()))?;
     let mut rec = Recorder::open(Volume::open(dev)?, WriterConfig::default())?;
     let before = rec.position(log).context("no such log")?;
-    rec.set_stream(
+    rec.set_track(
         log,
         0,
-        StreamInfo {
-            kind: StreamKind::Video,
+        TrackInfo {
+            kind: TrackKind::Video,
             codec: *b"avc1",
             timebase_num: 1,
             timebase_den: 90_000,
@@ -471,7 +471,7 @@ fn cmd_synth(target: &Path, log: u16, seconds: u64, bitrate: u64, fps: u64, gop:
         let pts = (i * 90_000 / fps) as i64;
         rec.append(
             log,
-            &Frame { stream_id: 0, ftype, pts, dts: pts, wall_ns: wall0 + (i * 1_000_000_000 / fps) as i64, data },
+            &Frame { track_id: 0, ftype, pts, dts: pts, wall_ns: wall0 + (i * 1_000_000_000 / fps) as i64, data },
         )?;
         if i % fps == fps - 1 {
             let t = std::time::Instant::now();
@@ -568,9 +568,9 @@ fn parse_codec(s: &str) -> Result<cromo_media::h26x::Codec, String> {
     }
 }
 
-fn parse_log_stream(s: &str) -> Result<(u16, u8), String> {
-    let (l, st) = s.split_once(':').ok_or("expected LOG:STREAM")?;
-    Ok((l.parse().map_err(|_| "bad log")?, st.parse().map_err(|_| "bad stream")?))
+fn parse_log_track(s: &str) -> Result<(u16, u8), String> {
+    let (l, st) = s.split_once(':').ok_or("expected LOG:TRACK")?;
+    Ok((l.parse().map_err(|_| "bad log")?, st.parse().map_err(|_| "bad track")?))
 }
 
 pub(crate) fn now_ns() -> u64 {

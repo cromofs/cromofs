@@ -18,7 +18,7 @@ pub const BLOCK_SIZE: usize = 4096;
 pub const SECTOR_SIZE: u32 = 512;
 pub const VERSION: u16 = 1;
 pub const MAX_LOGS: usize = 8;
-pub const MAX_STREAMS: usize = 16;
+pub const MAX_TRACKS: usize = 16;
 pub const LOG_NAME_LEN: usize = 48;
 pub const REC_HDR_SIZE: usize = 64;
 pub const REC_ALIGN: u64 = 8;
@@ -33,8 +33,8 @@ pub const MAGIC_SEG: u32 = u32::from_le_bytes(*b"A0SG");
 pub const MAGIC_REC: u32 = u32::from_le_bytes(*b"A0RC");
 pub const MAGIC_SUM: u32 = u32::from_le_bytes(*b"A0SM");
 
-/// Stream id used by PAD records.
-pub const PAD_STREAM: u8 = 0xFF;
+/// Track id used by PAD records.
+pub const PAD_TRACK: u8 = 0xFF;
 
 pub type Block = [u8; BLOCK_SIZE];
 
@@ -321,13 +321,13 @@ impl PtrRaw {
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
 #[repr(C)]
-struct StreamPtrsRaw {
+struct TrackPtrsRaw {
     last_kf: PtrRaw,
     last_rap: PtrRaw,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StreamPtrs {
+pub struct TrackPtrs {
     pub last_kf: Option<Ptr>,
     pub last_rap: Option<Ptr>,
 }
@@ -343,16 +343,16 @@ struct SegHeaderRaw {
     vol_uuid: [u8; 16],
     seg_seq: U64,
     seg_idx: U32,
-    nstreams: U16,
+    ntracks: U16,
     dir_every: U16,
     t_first: I64,
     epoch: U32,
     rsvd1: U32,
-    streams: [StreamPtrsRaw; MAX_STREAMS],
+    tracks: [TrackPtrsRaw; MAX_TRACKS],
 }
 
 const _: () = assert!(size_of::<PtrRaw>() == 24);
-const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_STREAMS);
+const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_TRACKS);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegHeader {
@@ -371,8 +371,8 @@ pub struct SegHeader {
     /// CRC of the encoded block: set by `decode`, ignored by `encode` (the
     /// encoded block carries its own, `hdr_crc_of`).
     pub crc: u32,
-    /// Index = stream id; length ≤ `MAX_STREAMS`.
-    pub streams: Vec<StreamPtrs>,
+    /// Index = track id; length ≤ `MAX_TRACKS`.
+    pub tracks: Vec<TrackPtrs>,
 }
 
 impl SegHeader {
@@ -380,8 +380,8 @@ impl SegHeader {
         if self.seg_seq == 0 {
             return Err(FormatError::Invalid("seg_seq"));
         }
-        if self.streams.len() > MAX_STREAMS {
-            return Err(FormatError::Invalid("nstreams"));
+        if self.tracks.len() > MAX_TRACKS {
+            return Err(FormatError::Invalid("ntracks"));
         }
         let mut raw = SegHeaderRaw::new_zeroed();
         raw.magic.set(MAGIC_SEG);
@@ -391,11 +391,11 @@ impl SegHeader {
         raw.vol_uuid = self.vol_uuid;
         raw.seg_seq.set(self.seg_seq);
         raw.seg_idx.set(self.seg_idx);
-        raw.nstreams.set(self.streams.len() as u16);
+        raw.ntracks.set(self.tracks.len() as u16);
         raw.dir_every.set(self.dir_every);
         raw.t_first.set(self.t_first);
         raw.epoch.set(self.epoch);
-        for (r, s) in raw.streams.iter_mut().zip(&self.streams) {
+        for (r, s) in raw.tracks.iter_mut().zip(&self.tracks) {
             r.last_kf = PtrRaw::from_opt(s.last_kf);
             r.last_rap = PtrRaw::from_opt(s.last_rap);
         }
@@ -411,9 +411,9 @@ impl SegHeader {
         if raw.version.get() != VERSION {
             return Err(FormatError::Version(raw.version.get()));
         }
-        let n = raw.nstreams.get() as usize;
-        if n > MAX_STREAMS {
-            return Err(FormatError::Invalid("nstreams"));
+        let n = raw.ntracks.get() as usize;
+        if n > MAX_TRACKS {
+            return Err(FormatError::Invalid("ntracks"));
         }
         if raw.seg_seq.get() == 0 {
             return Err(FormatError::Invalid("seg_seq"));
@@ -428,9 +428,9 @@ impl SegHeader {
             epoch: raw.epoch.get(),
             dir_every: raw.dir_every.get(),
             crc: raw.crc.get(),
-            streams: raw.streams[..n]
+            tracks: raw.tracks[..n]
                 .iter()
-                .map(|s| StreamPtrs { last_kf: s.last_kf.to_opt(), last_rap: s.last_rap.to_opt() })
+                .map(|s| TrackPtrs { last_kf: s.last_kf.to_opt(), last_rap: s.last_rap.to_opt() })
                 .collect(),
         })
     }
@@ -498,7 +498,7 @@ struct RecordHeaderRaw {
     rec_idx: U32,
     len: U32,
     prev_len: U32,
-    stream_id: u8,
+    track_id: u8,
     ftype: u8,
     flags: U16,
     pts: I64,
@@ -519,7 +519,7 @@ pub struct RecordHeader {
     pub len: u32,
     /// On-disk size of the previous record in this segment (0 for the first).
     pub prev_len: u32,
-    pub stream_id: u8,
+    pub track_id: u8,
     pub ftype: FType,
     pub flags: u16,
     pub pts: i64,
@@ -567,14 +567,14 @@ impl RecordHeader {
         if self.len > self.total_len {
             return Err(FormatError::Invalid("len > total_len"));
         }
-        if self.ftype == FType::Pad && (self.stream_id != PAD_STREAM || frag != 0) {
+        if self.ftype == FType::Pad && (self.track_id != PAD_TRACK || frag != 0) {
             return Err(FormatError::Invalid("pad"));
         }
-        if self.ftype == FType::Dir && (self.stream_id != PAD_STREAM || frag != 0) {
+        if self.ftype == FType::Dir && (self.track_id != PAD_TRACK || frag != 0) {
             return Err(FormatError::Invalid("dir"));
         }
-        if !matches!(self.ftype, FType::Pad | FType::Dir) && self.stream_id as usize >= MAX_STREAMS {
-            return Err(FormatError::Invalid("stream_id"));
+        if !matches!(self.ftype, FType::Pad | FType::Dir) && self.track_id as usize >= MAX_TRACKS {
+            return Err(FormatError::Invalid("track_id"));
         }
         Ok(())
     }
@@ -591,7 +591,7 @@ impl RecordHeader {
             rec_idx: self.rec_idx.into(),
             len: self.len.into(),
             prev_len: self.prev_len.into(),
-            stream_id: self.stream_id,
+            track_id: self.track_id,
             ftype: self.ftype as u8,
             flags: self.flags.into(),
             pts: self.pts.into(),
@@ -628,7 +628,7 @@ impl RecordHeader {
             rec_idx: raw.rec_idx.get(),
             len: raw.len.get(),
             prev_len: raw.prev_len.get(),
-            stream_id: raw.stream_id,
+            track_id: raw.track_id,
             ftype: FType::try_from(raw.ftype)?,
             flags: raw.flags.get(),
             pts,
@@ -690,7 +690,7 @@ pub fn encode_pad(
         rec_idx,
         len,
         prev_len,
-        stream_id: PAD_STREAM,
+        track_id: PAD_TRACK,
         ftype: FType::Pad,
         flags: 0,
         pts: 0,
@@ -707,32 +707,32 @@ pub fn encode_pad(
 }
 
 // ---------------------------------------------------------------------------
-// Stream info (payload of INFO records, §3.2)
+// Track info (payload of INFO records, §3.2)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum StreamKind {
+pub enum TrackKind {
     Video = 1,
     Audio = 2,
     Meta = 3,
 }
 
-impl TryFrom<u8> for StreamKind {
+impl TryFrom<u8> for TrackKind {
     type Error = FormatError;
     fn try_from(v: u8) -> Result<Self> {
         Ok(match v {
-            1 => StreamKind::Video,
-            2 => StreamKind::Audio,
-            3 => StreamKind::Meta,
-            _ => return Err(FormatError::Invalid("stream kind")),
+            1 => TrackKind::Video,
+            2 => TrackKind::Audio,
+            3 => TrackKind::Meta,
+            _ => return Err(FormatError::Invalid("track kind")),
         })
     }
 }
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
-struct StreamInfoRaw {
+struct TrackInfoRaw {
     version: u8,
     kind: u8,
     channels: U16,
@@ -745,12 +745,12 @@ struct StreamInfoRaw {
     extradata_len: U32,
 }
 
-const _: () = assert!(size_of::<StreamInfoRaw>() == 32);
+const _: () = assert!(size_of::<TrackInfoRaw>() == 32);
 
-/// Stream description, repeated at the start of every segment.
+/// Track description, repeated at the start of every segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamInfo {
-    pub kind: StreamKind,
+pub struct TrackInfo {
+    pub kind: TrackKind,
     /// Codec fourcc, e.g. `*b"avc1"`, `*b"hvc1"`, `*b"mp4a"`, `*b"Opus"`.
     pub codec: [u8; 4],
     pub timebase_num: u32,
@@ -763,12 +763,12 @@ pub struct StreamInfo {
     pub extradata: Vec<u8>,
 }
 
-impl StreamInfo {
+impl TrackInfo {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.timebase_num == 0 || self.timebase_den == 0 {
             return Err(FormatError::Invalid("timebase"));
         }
-        let raw = StreamInfoRaw {
+        let raw = TrackInfoRaw {
             version: 1,
             kind: self.kind as u8,
             channels: self.channels.into(),
@@ -786,7 +786,7 @@ impl StreamInfo {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
-        let (raw, rest) = StreamInfoRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
+        let (raw, rest) = TrackInfoRaw::read_from_prefix(b).map_err(|_| FormatError::Short)?;
         if raw.version != 1 {
             return Err(FormatError::Version(raw.version as u16));
         }
@@ -797,8 +797,8 @@ impl StreamInfo {
         if raw.timebase_num.get() == 0 || raw.timebase_den.get() == 0 {
             return Err(FormatError::Invalid("timebase"));
         }
-        Ok(StreamInfo {
-            kind: StreamKind::try_from(raw.kind)?,
+        Ok(TrackInfo {
+            kind: TrackKind::try_from(raw.kind)?,
             codec: raw.codec,
             timebase_num: raw.timebase_num.get(),
             timebase_den: raw.timebase_den.get(),
@@ -833,7 +833,7 @@ struct SummaryRaw {
 #[repr(C)]
 struct RapRaw {
     offset: U32,
-    stream_id: u8,
+    track_id: u8,
     ftype: u8,
     rsvd: U16,
     pts: I64,
@@ -852,7 +852,7 @@ pub mod sflags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RapEntry {
     pub offset: u32,
-    pub stream_id: u8,
+    pub track_id: u8,
     pub ftype: FType,
     pub pts: i64,
     pub t_key: i64,
@@ -905,7 +905,7 @@ impl Summary {
         for (i, r) in self.raps[..n].iter().enumerate() {
             let rr = RapRaw {
                 offset: r.offset.into(),
-                stream_id: r.stream_id,
+                track_id: r.track_id,
                 ftype: r.ftype as u8,
                 rsvd: 0.into(),
                 pts: r.pts.into(),
@@ -934,7 +934,7 @@ impl Summary {
             }
             raps.push(RapEntry {
                 offset: r.offset.get(),
-                stream_id: r.stream_id,
+                track_id: r.track_id,
                 ftype,
                 pts: r.pts.get(),
                 t_key: r.t_key.get(),

@@ -1,5 +1,5 @@
 use cromo::format::{
-    BLOCK_SIZE, DATA_OFF, FType, RecordHeader, SegHeader, StreamPtrs, encode_pad, encode_record, hdr_crc_of,
+    BLOCK_SIZE, DATA_OFF, FType, RecordHeader, SegHeader, TrackPtrs, encode_pad, encode_record, hdr_crc_of,
 };
 use cromo::sim::{CrashOpts, SimDev};
 use cromo::{BlockDev, MkfsOptions, SbSource, ScanStop, SegProbe, Volume, mkfs, scan_segment};
@@ -57,7 +57,7 @@ fn seg_header(seq: u64, idx: u32, uuid: [u8; 16]) -> SegHeader {
         epoch: 0,
         dir_every: 0,
         crc: 0,
-        streams: vec![StreamPtrs::default()],
+        tracks: vec![TrackPtrs::default()],
     }
 }
 
@@ -67,7 +67,7 @@ fn rec(seq: u64, idx: u32, prev_len: u32, prev_crc: u32) -> RecordHeader {
         rec_idx: idx,
         len: 0,
         prev_len,
-        stream_id: 0,
+        track_id: 0,
         ftype: if idx == 0 { FType::Key } else { FType::Other },
         flags: 0,
         pts: idx as i64,

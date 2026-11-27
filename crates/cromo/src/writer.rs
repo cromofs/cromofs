@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::io;
 
 use cromo_format::{
-    BLOCK_SIZE, DATA_OFF, DirEntry, FType, MAX_DIR_ENTRIES, MAX_RAPS, MAX_STREAMS, PAD_STREAM, Ptr, REC_ALIGN,
-    REC_HDR_SIZE, RapEntry, RecordHeader, SegHeader, StreamInfo, StreamPtrs, Summary, align_up, dir_payload_len,
+    BLOCK_SIZE, DATA_OFF, DirEntry, FType, MAX_DIR_ENTRIES, MAX_RAPS, MAX_TRACKS, PAD_TRACK, Ptr, REC_ALIGN,
+    REC_HDR_SIZE, RapEntry, RecordHeader, SegHeader, Summary, TrackInfo, TrackPtrs, align_up, dir_payload_len,
     encode_dir, encode_pad, encode_record, hdr_crc_of, rflags, sflags, summary_off,
 };
 
@@ -22,7 +22,7 @@ use crate::volume::{Error, Result, SegProbe, Volume, scan_segment};
 pub const CLOCK_BACKSTEP_NS: i64 = 2_000_000_000;
 /// Forward jumps beyond this are flagged `CLOCK_DISCONT` (§8).
 pub const CLOCK_FWD_JUMP_NS: i64 = 60_000_000_000;
-/// Max encoded size of one stream's INFO payload.
+/// Max encoded size of one track's INFO payload.
 pub const MAX_INFO_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Copy)]
@@ -49,7 +49,7 @@ impl Default for WriterConfig {
 /// One access unit to record.
 #[derive(Debug, Clone, Copy)]
 pub struct Frame<'a> {
-    pub stream_id: u8,
+    pub track_id: u8,
     /// `Key`, `SeekP` or `Other`.
     pub ftype: FType,
     pub pts: i64,
@@ -182,8 +182,8 @@ pub(crate) struct LogWriter {
     next_idx: u32,
     next_seq: u64,
 
-    streams: Vec<Option<StreamInfo>>,
-    ptrs: Vec<StreamPtrs>,
+    tracks: Vec<Option<TrackInfo>>,
+    ptrs: Vec<TrackPtrs>,
     clock: Clock,
     consecutive_abandons: u32,
     /// Summaries of closed segments, held until the segment's data area has
@@ -231,7 +231,7 @@ impl LogWriter {
             seg: None,
             next_idx: 0,
             next_seq: 1,
-            streams: Vec::new(),
+            tracks: Vec::new(),
             ptrs: Vec::new(),
             clock: Clock::new(),
             consecutive_abandons: 0,
@@ -244,21 +244,21 @@ impl LogWriter {
         let (idx, hdr) = (head.idx, head.hdr);
         w.next_idx = (idx + 1) % w.nsegs;
         w.next_seq = hdr.seg_seq + 1;
-        w.ptrs = hdr.streams.clone();
+        w.ptrs = hdr.tracks.clone();
         w.clock = Clock { t_key: hdr.t_first, epoch: hdr.epoch };
 
         let seg = match vol.read_segment(log_id, idx) {
             Ok(b) => b,
             // Unreadable head: start fresh in the next segment.
             Err(_) => {
-                w.recover_streams_from(vol, (idx + w.nsegs - 1) % w.nsegs, hdr.seg_seq - 1);
+                w.recover_tracks_from(vol, (idx + w.nsegs - 1) % w.nsegs, hdr.seg_seq - 1);
                 return Ok(w);
             }
         };
         let scan = scan_segment(&seg, hdr.seg_seq);
         w.absorb_records(&seg, &scan.records, idx, hdr.seg_seq);
-        if w.streams.iter().all(Option::is_none) {
-            w.recover_streams_from(vol, (idx + w.nsegs - 1) % w.nsegs, hdr.seg_seq - 1);
+        if w.tracks.iter().all(Option::is_none) {
+            w.recover_tracks_from(vol, (idx + w.nsegs - 1) % w.nsegs, hdr.seg_seq - 1);
         }
 
         let complete = scan.end == w.data_end && vol.read_summary(log_id, idx, hdr.seg_seq, hdr.crc)?.is_some();
@@ -277,7 +277,7 @@ impl LogWriter {
             if r.hdr.is_start() && r.hdr.ftype.is_rap() {
                 raps.push(RapEntry {
                     offset: r.offset,
-                    stream_id: r.hdr.stream_id,
+                    track_id: r.hdr.track_id,
                     ftype: r.hdr.ftype,
                     pts: r.hdr.pts,
                     t_key: r.hdr.t_key,
@@ -333,7 +333,7 @@ impl LogWriter {
         }
     }
 
-    /// Update streams, pointers and clock from a segment's valid records.
+    /// Update tracks, pointers and clock from a segment's valid records.
     fn absorb_records(&mut self, seg: &[u8], records: &[crate::volume::ScannedRecord], idx: u32, seq: u64) {
         for r in records {
             let h = &r.hdr;
@@ -344,14 +344,14 @@ impl LogWriter {
             match h.ftype {
                 FType::Info if !h.is_fragment() => {
                     let p = r.offset as usize + REC_HDR_SIZE;
-                    if let Ok(si) = StreamInfo::decode(&seg[p..p + h.len as usize]) {
-                        self.set_stream_slot(h.stream_id, si);
+                    if let Ok(si) = TrackInfo::decode(&seg[p..p + h.len as usize]) {
+                        self.set_track_slot(h.track_id, si);
                     }
                 }
                 ft if ft.is_rap() && h.is_start() => {
-                    self.ensure_stream_slots(h.stream_id);
+                    self.ensure_track_slots(h.track_id);
                     let p = Ptr { seg_idx: idx, offset: r.offset, seg_seq: seq, pts: h.pts };
-                    let sp = &mut self.ptrs[h.stream_id as usize];
+                    let sp = &mut self.ptrs[h.track_id as usize];
                     sp.last_rap = Some(p);
                     if ft == FType::Key {
                         sp.last_kf = Some(p);
@@ -362,8 +362,8 @@ impl LogWriter {
         }
     }
 
-    /// Fill in stream infos from an earlier segment (if it is the expected one).
-    fn recover_streams_from<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, seq: u64) {
+    /// Fill in track infos from an earlier segment (if it is the expected one).
+    fn recover_tracks_from<D: BlockDev>(&mut self, vol: &Volume<D>, idx: u32, seq: u64) {
         if seq == 0 {
             return;
         }
@@ -374,8 +374,8 @@ impl LogWriter {
                     for r in &scan.records {
                         if r.hdr.ftype == FType::Info && !r.hdr.is_fragment() {
                             let p = r.offset as usize + REC_HDR_SIZE;
-                            if let Ok(si) = StreamInfo::decode(&seg[p..p + r.hdr.len as usize]) {
-                                self.set_stream_slot(r.hdr.stream_id, si);
+                            if let Ok(si) = TrackInfo::decode(&seg[p..p + r.hdr.len as usize]) {
+                                self.set_track_slot(r.hdr.track_id, si);
                             }
                         }
                     }
@@ -384,19 +384,19 @@ impl LogWriter {
         }
     }
 
-    fn ensure_stream_slots(&mut self, id: u8) {
+    fn ensure_track_slots(&mut self, id: u8) {
         let n = id as usize + 1;
-        if self.streams.len() < n {
-            self.streams.resize(n, None);
+        if self.tracks.len() < n {
+            self.tracks.resize(n, None);
         }
         if self.ptrs.len() < n {
-            self.ptrs.resize(n, StreamPtrs::default());
+            self.ptrs.resize(n, TrackPtrs::default());
         }
     }
 
-    fn set_stream_slot(&mut self, id: u8, si: StreamInfo) {
-        self.ensure_stream_slots(id);
-        self.streams[id as usize] = Some(si);
+    fn set_track_slot(&mut self, id: u8, si: TrackInfo) {
+        self.ensure_track_slots(id);
+        self.tracks[id as usize] = Some(si);
     }
 
     // --- writing -----------------------------------------------------------
@@ -448,7 +448,7 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Open the next segment: header + INFO for every known stream.
+    /// Open the next segment: header + INFO for every known track.
     fn open_seg<D: BlockDev>(&mut self, dev: &D) -> Result<()> {
         debug_assert!(self.seg.is_none());
         // Ring wrapped within one commit interval: the held summary is moot.
@@ -467,7 +467,7 @@ impl LogWriter {
             epoch: self.clock.epoch,
             dir_every: self.dir_every,
             crc: 0,
-            streams: self.ptrs.clone(),
+            tracks: self.ptrs.clone(),
         };
         let block = hdr.encode()?;
         self.seg = Some(OpenSeg {
@@ -498,8 +498,8 @@ impl LogWriter {
         if self.dir_every > 0 && hdr.seg_seq % self.dir_every as u64 == 0 && !self.dir_hist.is_empty() {
             self.emit_dir()?;
         }
-        for id in 0..self.streams.len() {
-            if let Some(si) = self.streams[id].clone() {
+        for id in 0..self.tracks.len() {
+            if let Some(si) = self.tracks[id].clone() {
                 self.emit_info(id as u8, &si)?;
             }
         }
@@ -526,7 +526,7 @@ impl LogWriter {
             rec_idx: seg.rec_idx,
             len: 0,
             prev_len: seg.prev_len,
-            stream_id: PAD_STREAM,
+            track_id: PAD_TRACK,
             ftype: FType::Dir,
             flags: 0,
             pts: 0,
@@ -544,7 +544,7 @@ impl LogWriter {
         Ok(())
     }
 
-    fn emit_info(&mut self, id: u8, si: &StreamInfo) -> Result<()> {
+    fn emit_info(&mut self, id: u8, si: &TrackInfo) -> Result<()> {
         let payload = si.encode()?;
         let t_key = self.clock.t_key;
         let seg = self.seg.as_mut().expect("open segment");
@@ -554,7 +554,7 @@ impl LogWriter {
             rec_idx: seg.rec_idx,
             len: 0,
             prev_len: seg.prev_len,
-            stream_id: id,
+            track_id: id,
             ftype: FType::Info,
             flags: 0,
             pts: 0,
@@ -648,8 +648,8 @@ impl LogWriter {
         if !matches!(f.ftype, FType::Key | FType::SeekP | FType::Other) {
             return Err(Error::InvalidArgument("frame ftype must be Key, SeekP or Other".into()));
         }
-        if f.stream_id as usize >= MAX_STREAMS {
-            return Err(Error::InvalidArgument("stream_id".into()));
+        if f.track_id as usize >= MAX_TRACKS {
+            return Err(Error::InvalidArgument("track_id".into()));
         }
         let total = u32::try_from(f.data.len()).map_err(|_| Error::InvalidArgument("frame too large".into()))?;
         // Close a full segment before ticking the clock: its summary must
@@ -680,7 +680,7 @@ impl LogWriter {
                 rec_idx: seg.rec_idx,
                 len: 0,
                 prev_len: seg.prev_len,
-                stream_id: f.stream_id,
+                track_id: f.track_id,
                 ftype: f.ftype,
                 flags: frag | if discont && first { rflags::CLOCK_DISCONT } else { 0 },
                 pts: f.pts,
@@ -704,10 +704,10 @@ impl LogWriter {
                 r.nsegs = (here.1 - r.seg_seq + 1) as u32;
             }
             if first && f.ftype.is_rap() {
-                seg.raps.push(RapEntry { offset: start, stream_id: f.stream_id, ftype: f.ftype, pts: f.pts, t_key });
+                seg.raps.push(RapEntry { offset: start, track_id: f.track_id, ftype: f.ftype, pts: f.pts, t_key });
                 let p = Ptr { seg_idx: seg.idx, offset: start, seg_seq: seg.seq, pts: f.pts };
-                self.ensure_stream_slots(f.stream_id);
-                let sp = &mut self.ptrs[f.stream_id as usize];
+                self.ensure_track_slots(f.track_id);
+                let sp = &mut self.ptrs[f.track_id as usize];
                 sp.last_rap = Some(p);
                 if f.ftype == FType::Key {
                     sp.last_kf = Some(p);
@@ -725,18 +725,18 @@ impl LogWriter {
         Ok(rref.expect("at least one record written"))
     }
 
-    fn set_stream<D: BlockDev>(&mut self, dev: &D, id: u8, si: StreamInfo) -> Result<()> {
-        if id as usize >= MAX_STREAMS {
-            return Err(Error::InvalidArgument("stream_id".into()));
+    fn set_track<D: BlockDev>(&mut self, dev: &D, id: u8, si: TrackInfo) -> Result<()> {
+        if id as usize >= MAX_TRACKS {
+            return Err(Error::InvalidArgument("track_id".into()));
         }
         if si.encode()?.len() > MAX_INFO_BYTES {
-            return Err(Error::InvalidArgument("stream info too large".into()));
+            return Err(Error::InvalidArgument("track info too large".into()));
         }
-        if self.streams.get(id as usize).and_then(Option::as_ref) == Some(&si) {
+        if self.tracks.get(id as usize).and_then(Option::as_ref) == Some(&si) {
             return Ok(());
         }
-        self.set_stream_slot(id, si.clone());
-        // Emit now unless the next segment open will (it writes all streams).
+        self.set_track_slot(id, si.clone());
+        // Emit now unless the next segment open will (it writes all tracks).
         if self.seg.is_some() {
             let need = (REC_HDR_SIZE + MAX_INFO_BYTES) as u32;
             if self.data_end - self.seg.as_ref().unwrap().off < need {
@@ -847,19 +847,19 @@ impl<D: BlockDev> Recorder<D> {
         r
     }
 
-    /// Streams known for a log (recovered from disk or set by the caller).
-    pub fn streams(&self, log: u16) -> &[Option<StreamInfo>] {
-        self.logs.get(log as usize).map_or(&[], |l| &l.streams)
+    /// Tracks known for a log (recovered from disk or set by the caller).
+    pub fn tracks(&self, log: u16) -> &[Option<TrackInfo>] {
+        self.logs.get(log as usize).map_or(&[], |l| &l.tracks)
     }
 
-    /// Register or update a stream. Writes an INFO record if it changed.
-    pub fn set_stream(&mut self, log: u16, stream_id: u8, info: StreamInfo) -> Result<()> {
+    /// Register or update a track. Writes an INFO record if it changed.
+    pub fn set_track(&mut self, log: u16, track_id: u8, info: TrackInfo) -> Result<()> {
         let Recorder { vol, logs, read_only } = self;
         if *read_only {
             return Err(Error::WriteProtected);
         }
         let l = logs.get_mut(log as usize).ok_or_else(|| Error::InvalidArgument(format!("no log {log}")))?;
-        let r = l.set_stream(vol.dev(), stream_id, info);
+        let r = l.set_track(vol.dev(), track_id, info);
         self.check(r)
     }
 

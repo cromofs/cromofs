@@ -1,7 +1,7 @@
 //! Playhead (§9): seeks, decode order, trick play, live follow and the ring
 //! tail, checked against a whole-log read.
 
-use cromo::format::{FType, StreamInfo, StreamKind};
+use cromo::format::{FType, TrackInfo, TrackKind};
 use cromo::sim::SimDev;
 use cromo::{Dir, Frame, LogFrame, LogReader, MkfsOptions, Playhead, Recorder, Volume, WriterConfig, mkfs, read_log};
 use rand::rngs::StdRng;
@@ -22,16 +22,16 @@ fn recorder(dev: &SimDev) -> Recorder<&SimDev> {
     Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap()
 }
 
-fn info(kind: StreamKind, width: u32) -> StreamInfo {
-    StreamInfo {
+fn info(kind: TrackKind, width: u32) -> TrackInfo {
+    TrackInfo {
         kind,
-        codec: if kind == StreamKind::Video { *b"avc1" } else { *b"mp4a" },
+        codec: if kind == TrackKind::Video { *b"avc1" } else { *b"mp4a" },
         timebase_num: 1,
         timebase_den: 90_000,
         width,
-        height: if kind == StreamKind::Video { 360 } else { 0 },
-        sample_rate: if kind == StreamKind::Audio { 48_000 } else { 0 },
-        channels: if kind == StreamKind::Audio { 1 } else { 0 },
+        height: if kind == TrackKind::Video { 360 } else { 0 },
+        sample_rate: if kind == TrackKind::Audio { 48_000 } else { 0 },
+        channels: if kind == TrackKind::Audio { 1 } else { 0 },
         extradata: vec![1, 2, 3],
     }
 }
@@ -55,7 +55,7 @@ impl Gen {
         if self.tick % 2 == 0 {
             let d = vec![0xAA; self.rng.random_range(100..400)];
             let pts = self.tick * 480;
-            let f = Frame { stream_id: AUDIO, ftype: FType::Other, pts, dts: pts, wall_ns: self.wall, data: &d };
+            let f = Frame { track_id: AUDIO, ftype: FType::Other, pts, dts: pts, wall_ns: self.wall, data: &d };
             r.append(0, &f).unwrap();
         }
         if self.tick % 3 == 0 {
@@ -71,7 +71,7 @@ impl Gen {
             self.gop_left -= 1;
             let d = vec![n as u8; len];
             let pts = n * 3000;
-            r.append(0, &Frame { stream_id: VIDEO, ftype, pts, dts: pts, wall_ns: self.wall, data: &d }).unwrap();
+            r.append(0, &Frame { track_id: VIDEO, ftype, pts, dts: pts, wall_ns: self.wall, data: &d }).unwrap();
         }
         if self.tick % 100 == 0 {
             r.commit().unwrap();
@@ -79,13 +79,13 @@ impl Gen {
     }
 }
 
-fn stream_frames(all: &[LogFrame], stream: u8) -> Vec<LogFrame> {
-    all.iter().filter(|f| f.stream_id == stream).cloned().collect()
+fn track_frames(all: &[LogFrame], track: u8) -> Vec<LogFrame> {
+    all.iter().filter(|f| f.track_id == track).cloned().collect()
 }
 
 /// What a playhead started at `start` must return: for a KEY, every frame of
-/// the stream from it; for a SEEK_P, its KEY (lead-in), then the SEEK_P and
-/// every later frame of the stream.
+/// the track from it; for a SEEK_P, its KEY (lead-in), then the SEEK_P and
+/// every later frame of the track.
 fn expected(frames: &[LogFrame], start: cromo::Pos) -> Vec<(cromo::Pos, bool)> {
     let i = frames.iter().position(|f| f.pos() == start).expect("start frame in log");
     let mut out = Vec::new();
@@ -105,8 +105,8 @@ fn played<'v, D: cromo::BlockDev>(ph: &mut Playhead<'v, D>, rd: &LogReader<'v, D
 fn seek_time_starts_at_the_right_frame_and_plays_in_order() {
     let dev = setup(64);
     let mut r = recorder(&dev);
-    r.set_stream(0, VIDEO, info(StreamKind::Video, 640)).unwrap();
-    r.set_stream(0, AUDIO, info(StreamKind::Audio, 0)).unwrap();
+    r.set_track(0, VIDEO, info(TrackKind::Video, 640)).unwrap();
+    r.set_track(0, AUDIO, info(TrackKind::Audio, 0)).unwrap();
     let mut g = Gen::new(1);
     for _ in 0..8000 {
         g.step(&mut r);
@@ -115,8 +115,8 @@ fn seek_time_starts_at_the_right_frame_and_plays_in_order() {
     let vol = Volume::open(&dev).unwrap();
     let rd = LogReader::open(&vol, 0).unwrap();
     let all = read_log(&vol, 0).unwrap().frames;
-    let video = stream_frames(&all, VIDEO);
-    let audio = stream_frames(&all, AUDIO);
+    let video = track_frames(&all, VIDEO);
+    let audio = track_frames(&all, AUDIO);
     let span = rd.index().spans[0];
     let mut rng = StdRng::seed_from_u64(11);
     let mut seekp_starts = 0;
@@ -130,7 +130,7 @@ fn seek_time_starts_at_the_right_frame_and_plays_in_order() {
         assert_eq!(start, want, "t={t}");
         seekp_starts += (video.iter().find(|f| f.pos() == start).unwrap().ftype == FType::SeekP) as u32;
         assert_eq!(played(&mut v, &rd), expected(&video, start));
-        assert_eq!(v.stream_info().unwrap().kind, StreamKind::Video);
+        assert_eq!(v.track_info().unwrap().kind, TrackKind::Video);
         // Audio starts at its first frame with t_key ≥ t.
         let mut a = Playhead::new(AUDIO);
         assert!(a.seek_time(&rd, Some(span.epoch), t));
@@ -158,7 +158,7 @@ fn seek_rap_steps_through_raps_both_ways() {
     let vol = Volume::open(&dev).unwrap();
     let rd = LogReader::open(&vol, 0).unwrap();
     // Decodable RAPs: a SEEK_P at the ring tail may have lost its KEY.
-    let video = stream_frames(&read_log(&vol, 0).unwrap().frames, VIDEO);
+    let video = track_frames(&read_log(&vol, 0).unwrap().frames, VIDEO);
     let first_key = video.iter().position(|f| f.ftype == FType::Key).unwrap();
     let raps: Vec<_> = video[first_key..].iter().filter(|f| f.ftype.is_rap()).map(|f| f.pos()).collect();
     assert!(video[..first_key].iter().any(|f| f.ftype == FType::SeekP), "ring tail starts mid-GOP");
@@ -224,12 +224,12 @@ fn follows_a_live_recording_across_refreshes_and_laps() {
     let cur = read_log(&vol, 0).unwrap().frames;
     for (got, s) in [(&got_v, VIDEO), (&got_a, AUDIO)] {
         assert!(got.windows(2).all(|w| w[0].pos() < w[1].pos()));
-        assert!(got.iter().all(|f| f.stream_id == s));
+        assert!(got.iter().all(|f| f.track_id == s));
         let pts: Vec<i64> = got.iter().map(|f| f.pts).collect();
         assert!(pts.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(got.last(), stream_frames(&cur, s).last());
+        assert_eq!(got.last(), track_frames(&cur, s).last());
         // Everything still live after the last lap was read, in order.
-        let live = stream_frames(&cur, s);
+        let live = track_frames(&cur, s);
         let tail = &got[got.len() - live.len()..];
         assert_eq!(tail, &live[..]);
     }
@@ -246,7 +246,7 @@ fn ring_tail_starts_at_a_decodable_rap() {
     r.commit().unwrap();
     let vol = Volume::open(&dev).unwrap();
     let rd = LogReader::open(&vol, 0).unwrap();
-    let video = stream_frames(&read_log(&vol, 0).unwrap().frames, VIDEO);
+    let video = track_frames(&read_log(&vol, 0).unwrap().frames, VIDEO);
     let span = rd.index().spans[0];
     // The oldest time: its RAP (or its SEEK_P's KEY) may be gone.
     for t in [span.t_start, span.t_start + SEC / 2, span.t_start + 2 * SEC] {
@@ -264,12 +264,12 @@ fn ring_tail_starts_at_a_decodable_rap() {
 fn config_changes_and_clock_epochs() {
     let dev = setup(96);
     let mut r = recorder(&dev);
-    r.set_stream(0, VIDEO, info(StreamKind::Video, 640)).unwrap();
+    r.set_track(0, VIDEO, info(TrackKind::Video, 640)).unwrap();
     let mut g = Gen::new(5);
     let mut step_back_at = 0;
     for i in 0..6000 {
         if i == 2000 {
-            r.set_stream(0, VIDEO, info(StreamKind::Video, 1280)).unwrap();
+            r.set_track(0, VIDEO, info(TrackKind::Video, 1280)).unwrap();
         }
         if i == 4000 {
             step_back_at = g.wall;
@@ -286,7 +286,7 @@ fn config_changes_and_clock_epochs() {
     let changed: Vec<_> = out.iter().filter(|p| p.config_changed).collect();
     assert_eq!(changed.len(), 1, "one KEY after the change");
     assert_eq!(changed[0].frame.ftype, FType::Key);
-    assert_eq!(v.stream_info().unwrap().width, 1280);
+    assert_eq!(v.track_info().unwrap().width, 1280);
     assert_eq!(out.windows(2).filter(|w| w[0].frame.epoch != w[1].frame.epoch).count(), 1);
     // A time recorded twice: latest epoch by default, or the one asked for.
     let t = step_back_at - 10 * SEC;

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use std::collections::HashMap;
 
-use cromo_format::{DirEntry, FType, RapEntry, SegHeader, StreamInfo, sflags};
+use cromo_format::{DirEntry, FType, RapEntry, SegHeader, TrackInfo, sflags};
 
 use crate::dev::BlockDev;
 use crate::reader::{FrameIter, LoadedSeg, LogFrame, Pos, SegCache, live_segments, load_cached, load_segment};
@@ -69,7 +69,7 @@ impl EpochSpan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rap {
     pub pos: Pos,
-    pub stream_id: u8,
+    pub track_id: u8,
     pub ftype: FType,
     pub pts: i64,
     pub t_key: i64,
@@ -445,12 +445,12 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
     }
 
     /// RAPs whose first fragment is in index entry `i`, in log order (all
-    /// streams). From the summary when usable (one 4 KiB read), else a scan.
+    /// tracks). From the summary when usable (one 4 KiB read), else a scan.
     pub fn entry_raps(&self, i: usize) -> Vec<Rap> {
         self.seg_raps(i)
     }
 
-    /// `(stream, epoch, t_key)` of every frame starting in entry `i` (reads
+    /// `(track, epoch, t_key)` of every frame starting in entry `i` (reads
     /// the segment). For finding recording gaps inside one segment.
     pub fn entry_times(&self, i: usize) -> Vec<(u8, u32, i64)> {
         let Some(seg) = self.load(&self.index.entries[i]) else { return Vec::new() };
@@ -458,7 +458,7 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
             .iter()
             .zip(&seg.epochs)
             .filter(|(r, _)| r.hdr.is_start() && !r.hdr.ftype.is_meta())
-            .map(|(r, &e)| (r.hdr.stream_id, e, r.hdr.t_key))
+            .map(|(r, &e)| (r.hdr.track_id, e, r.hdr.t_key))
             .collect()
     }
 
@@ -468,7 +468,7 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
         let log = self.index.log_id;
         let mk = |r: &RapEntry, epoch| Rap {
             pos: Pos { seg_seq: e.seq, seg_idx: e.idx, offset: r.offset },
-            stream_id: r.stream_id,
+            track_id: r.track_id,
             ftype: r.ftype,
             pts: r.pts,
             t_key: r.t_key,
@@ -486,36 +486,33 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
             .filter(|(r, _)| r.hdr.is_start() && r.hdr.ftype.is_rap())
             .map(|(r, &ep)| {
                 let h = &r.hdr;
-                mk(
-                    &RapEntry { offset: r.offset, stream_id: h.stream_id, ftype: h.ftype, pts: h.pts, t_key: h.t_key },
-                    ep,
-                )
+                mk(&RapEntry { offset: r.offset, track_id: h.track_id, ftype: h.ftype, pts: h.pts, t_key: h.t_key }, ep)
             })
             .collect()
     }
 
-    /// The last RAP of `stream` in `span`'s epoch with `t_key ≤ t`.
-    pub fn rap_at_or_before(&self, stream: u8, span: &EpochSpan, t: i64) -> Option<Rap> {
+    /// The last RAP of `track` in `span`'s epoch with `t_key ≤ t`.
+    pub fn rap_at_or_before(&self, track: u8, span: &EpochSpan, t: i64) -> Option<Rap> {
         let k = self.index.seek_entry(span, t);
         // Walk back through the span. RAPs are dense (≥ 1 per GOP, and SEEK_P
         // ~1 s), and each step costs one 4 KiB summary read.
         (span.first..=k).rev().find_map(|i| {
-            self.seg_raps(i).into_iter().rev().find(|r| r.stream_id == stream && r.epoch == span.epoch && r.t_key <= t)
+            self.seg_raps(i).into_iter().rev().find(|r| r.track_id == track && r.epoch == span.epoch && r.t_key <= t)
         })
     }
 
     /// For each epoch whose time range covers `t`, in log order: the RAP of
-    /// `stream` to start playback at — the last at or before `t`, or, if that
+    /// `track` to start playback at — the last at or before `t`, or, if that
     /// has been reclaimed (ring tail), the first after it in the same epoch.
-    pub fn find_time(&self, stream: u8, t: i64) -> Vec<Rap> {
+    pub fn find_time(&self, track: u8, t: i64) -> Vec<Rap> {
         self.index
             .spans
             .iter()
             .filter(|s| s.covers(t))
             .filter_map(|s| {
-                self.rap_at_or_before(stream, s, t).or_else(|| {
+                self.rap_at_or_before(track, s, t).or_else(|| {
                     let from = self.index.entries[s.first];
-                    self.raps(stream, Pos { seg_seq: from.seq, seg_idx: from.idx, offset: 0 }, Dir::Forward, true)
+                    self.raps(track, Pos { seg_seq: from.seq, seg_idx: from.idx, offset: 0 }, Dir::Forward, true)
                         .take_while(|r| r.epoch <= s.epoch)
                         .find(|r| r.epoch == s.epoch && r.t_key >= t)
                 })
@@ -523,36 +520,36 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
             .collect()
     }
 
-    /// RAPs of `stream` strictly after (`Forward`) or before (`Backward`)
+    /// RAPs of `track` strictly after (`Forward`) or before (`Backward`)
     /// `from`, in that direction, crossing epochs. `inclusive` also yields a
     /// RAP exactly at `from`.
-    pub fn raps(&self, stream: u8, from: Pos, dir: Dir, inclusive: bool) -> RapIter<'_, 'a, D> {
+    pub fn raps(&self, track: u8, from: Pos, dir: Dir, inclusive: bool) -> RapIter<'_, 'a, D> {
         let (start, exact) = match self.index.entry_for(from.seg_seq) {
             Ok(i) => (i as isize, true),
             // Not live (reclaimed or a hole): start at the neighbouring entry.
             Err(i) => (if dir == Dir::Forward { i as isize } else { i as isize - 1 }, false),
         };
-        RapIter { r: self, stream, dir, next: start, buf: Vec::new(), from: exact.then_some((from, inclusive)) }
+        RapIter { r: self, track, dir, next: start, buf: Vec::new(), from: exact.then_some((from, inclusive)) }
     }
 
-    pub fn raps_backward(&self, stream: u8, from: Pos) -> RapIter<'_, 'a, D> {
-        self.raps(stream, from, Dir::Backward, false)
+    pub fn raps_backward(&self, track: u8, from: Pos) -> RapIter<'_, 'a, D> {
+        self.raps(track, from, Dir::Backward, false)
     }
 
-    pub fn raps_forward(&self, stream: u8, from: Pos) -> RapIter<'_, 'a, D> {
-        self.raps(stream, from, Dir::Forward, false)
+    pub fn raps_forward(&self, track: u8, from: Pos) -> RapIter<'_, 'a, D> {
+        self.raps(track, from, Dir::Forward, false)
     }
 
-    /// The `KEY` a RAP depends on: itself, or for `SEEK_P` the stream's
+    /// The `KEY` a RAP depends on: itself, or for `SEEK_P` the track's
     /// nearest preceding `KEY` (the GOP keyframe). `None` if reclaimed.
     pub fn key_for(&self, rap: &Rap) -> Option<Rap> {
         if rap.ftype == FType::Key {
             return Some(*rap);
         }
-        self.raps(rap.stream_id, rap.pos, Dir::Backward, false).find(|r| r.ftype == FType::Key)
+        self.raps(rap.track_id, rap.pos, Dir::Backward, false).find(|r| r.ftype == FType::Key)
     }
 
-    /// Frames from `pos` onward, all streams, in log order.
+    /// Frames from `pos` onward, all tracks, in log order.
     pub fn frames_from(&self, pos: Pos) -> FrameIter<'a, D> {
         let (i, off) = match self.index.entry_for(pos.seg_seq) {
             Ok(i) => (i, pos.offset),
@@ -562,23 +559,23 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
     }
 
     /// Frames from the start of the segment where `t` falls in `span`, in
-    /// log order. Callers skip frames with `t_key < t` (audio, data streams).
+    /// log order. Callers skip frames with `t_key < t` (audio, data tracks).
     pub fn frames_at_time(&self, span: &EpochSpan, t: i64) -> FrameIter<'a, D> {
         let i = self.index.seek_entry(span, t);
         FrameIter::new(self.vol, self.index.log_id, self.index.segs_from(i), 0).with_cache(self.cache.clone())
     }
 
-    /// Stream configs in effect at `pos`: from the INFO records before it in
-    /// its segment (every segment starts with INFO for all known streams).
-    pub fn streams_at(&self, pos: Pos) -> Vec<(u8, StreamInfo)> {
+    /// Track configs in effect at `pos`: from the INFO records before it in
+    /// its segment (every segment starts with INFO for all known tracks).
+    pub fn tracks_at(&self, pos: Pos) -> Vec<(u8, TrackInfo)> {
         let Ok(i) = self.index.entry_for(pos.seg_seq) else { return Vec::new() };
         let Some(seg) = self.load(&self.index.entries[i]) else { return Vec::new() };
-        let mut out: Vec<(u8, StreamInfo)> = Vec::new();
+        let mut out: Vec<(u8, TrackInfo)> = Vec::new();
         for r in seg.records.iter().take_while(|r| r.offset <= pos.offset) {
             if r.hdr.ftype == FType::Info && !r.hdr.is_fragment() {
-                if let Ok(si) = StreamInfo::decode(seg.payload(r)) {
-                    out.retain(|(id, _)| *id != r.hdr.stream_id);
-                    out.push((r.hdr.stream_id, si));
+                if let Ok(si) = TrackInfo::decode(seg.payload(r)) {
+                    out.retain(|(id, _)| *id != r.hdr.track_id);
+                    out.push((r.hdr.track_id, si));
                 }
             }
         }
@@ -586,14 +583,14 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
         out
     }
 
-    pub fn stream_info(&self, pos: Pos, stream: u8) -> Option<StreamInfo> {
-        self.streams_at(pos).into_iter().find(|(id, _)| *id == stream).map(|(_, s)| s)
+    pub fn track_info(&self, pos: Pos, track: u8) -> Option<TrackInfo> {
+        self.tracks_at(pos).into_iter().find(|(id, _)| *id == track).map(|(_, s)| s)
     }
 
-    /// Stream configs at the newest data of the log.
-    pub fn latest_streams(&self) -> Vec<(u8, StreamInfo)> {
+    /// Track configs at the newest data of the log.
+    pub fn latest_tracks(&self) -> Vec<(u8, TrackInfo)> {
         let Some(e) = self.index.entries.last() else { return Vec::new() };
-        self.streams_at(Pos { seg_seq: e.seq, seg_idx: e.idx, offset: u32::MAX })
+        self.tracks_at(Pos { seg_seq: e.seq, seg_idx: e.idx, offset: u32::MAX })
     }
 
     /// The frame starting at `pos`, if complete and readable.
@@ -625,8 +622,8 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
         Some(v)
     }
 
-    /// Decode order for `stream` starting at `rap`: `KEY`, then (for a
-    /// `SEEK_P`) the `SEEK_P` and every later frame of the stream. Frames
+    /// Decode order for `track` starting at `rap`: `KEY`, then (for a
+    /// `SEEK_P`) the `SEEK_P` and every later frame of the track. Frames
     /// between the `KEY` and the `SEEK_P` are skipped: a `SEEK_P` references
     /// only the keyframe.
     pub fn decode_from(&self, rap: &Rap) -> Option<impl Iterator<Item = LogFrame> + 'a> {
@@ -636,8 +633,8 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
         if rest.peek().is_none_or(|f| f.pos() != rap.pos) {
             return None;
         }
-        let stream = rap.stream_id;
-        Some(first.into_iter().chain(rest.filter(move |f| f.stream_id == stream)))
+        let track = rap.track_id;
+        Some(first.into_iter().chain(rest.filter(move |f| f.track_id == track)))
     }
 }
 
@@ -647,10 +644,10 @@ pub enum Dir {
     Backward,
 }
 
-/// Iterator over RAPs of one stream; see [`LogReader::raps`].
+/// Iterator over RAPs of one track; see [`LogReader::raps`].
 pub struct RapIter<'r, 'a, D: BlockDev> {
     r: &'r LogReader<'a, D>,
-    stream: u8,
+    track: u8,
     dir: Dir,
     /// Next index entry to load.
     next: isize,
@@ -673,7 +670,7 @@ impl<D: BlockDev> Iterator for RapIter<'_, '_, D> {
             }
             let i = self.next as usize;
             self.next += if self.dir == Dir::Forward { 1 } else { -1 };
-            let mut v: Vec<Rap> = self.r.seg_raps(i).into_iter().filter(|r| r.stream_id == self.stream).collect();
+            let mut v: Vec<Rap> = self.r.seg_raps(i).into_iter().filter(|r| r.track_id == self.track).collect();
             if let Some((p, incl)) = self.from.take() {
                 v.retain(|r| match self.dir {
                     Dir::Forward => r.pos.offset > p.offset || (incl && r.pos.offset == p.offset),

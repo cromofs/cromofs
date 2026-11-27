@@ -5,7 +5,7 @@ A log-structured filesystem for continuous video recording (CVR) on microSD and 
 - Design and on-disk format: [`DESIGN.md`](DESIGN.md)
 - Project site: [`site/index.html`](site/index.html)
 
-**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. Playback is the application's: `cromo::Playhead` returns a stream's frames in decode order by time, with trick play and live follow, for MSE, Media over QUIC or WebRTC. M4 is done: raw-device I/O on Linux, a recorder daemon (`cromo record`; a 24 h soak passed on the test card), card health (`cromo health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
+**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. Playback is the application's: `cromo::Playhead` returns a track's frames in decode order by time, with trick play and live follow, for MSE, Media over QUIC or WebRTC. M4 is done: raw-device I/O on Linux, a recorder daemon (`cromo record`; a 24 h soak passed on the test card), card health (`cromo health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
 
 ## Build
 
@@ -29,12 +29,12 @@ sudo ln -s "$(command -v cromo)" /usr/local/sbin/mkfs.cromofs
 sudo mkfs.cromofs -f /dev/mmcblk0
 cromo info vol.img
 cromo dump vol.img --log 0 [--seg N]
-cromo synth vol.img --log 1 --seconds 60 --bitrate 8M   # record a synthetic stream
+cromo synth vol.img --log 1 --seconds 60 --bitrate 8M   # record a synthetic track
 
 # Real media: Annex B video (no B-frames) + optional AAC (ADTS)
 ffmpeg -i in.mp4 -c:v copy -bsf:v h264_mp4toannexb -an v.h264 -vn -c:a copy a.aac
 cromo ingest vol.img --video v.h264 --audio a.aac [--fps 30] [--start 2026-11-10T12:00:00Z]
-cromo ls vol.img                                        # streams, clock epochs, time ranges
+cromo ls vol.img                                        # tracks, clock epochs, time ranges
 cromo export vol.img --at 2026-11-10T12:00:10Z --duration 30 -o clip.h264 --audio-out clip.aac
 cromo export vol.img --at end-60 -o last-minute.h264    # also: start, start+S; --epoch N
 

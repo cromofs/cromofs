@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Recorder end to end (M4): encode a 40 s MPEG-TS with two video tiers and
 # AAC, replay it in real time (`ffmpeg -re -c copy`) into `cromo record`, then
-# export every stream and check that each video frame and audio packet is
+# export every track and check that each video frame and audio packet is
 # bit-identical to the source, with the source's timing.
 #
 # Usage: scripts/e2e-record.sh [workdir] [target]   (target: image (default) or a device)
