@@ -1,4 +1,4 @@
-//! CromoFS on-disk format (see `DESIGN.md` §2–§3).
+//! CromoFS on-disk format (see `SPEC.md` §2–§3).
 //!
 //! Pure data: fixed-layout little-endian structures, CRC32C sealing, and
 //! encode/decode into domain types. No I/O. Decoders must never panic on

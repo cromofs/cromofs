@@ -8,7 +8,7 @@
 //! blocks and caches. When either reaches 100 % the card makes itself
 //! permanently read-only: writes fail with `WP_VIOLATION` and the CSD's
 //! `PERM_WRITE_PROTECT` bit is set. A recorder should alert well before that,
-//! and CromoFS then serves playback only (DESIGN.md §10).
+//! and CromoFS then serves playback only (SPEC.md §10).
 //!
 //! [`parse`] decodes a block on any platform. [`query`] sends the command
 //! through Linux's `MMC_IOC_CMD` ioctl, which needs a native SD host

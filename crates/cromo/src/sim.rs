@@ -1,5 +1,5 @@
 //! Simulated block device with crash, torn-write and fault injection
-//! (DESIGN.md §11 "SimDev crash model").
+//! (docs/implementation.md, "SimDev crash model").
 //!
 //! Model: writes are visible to reads immediately but are only *durable*
 //! after `flush()`. At a crash, the persisted image is all flushed data plus

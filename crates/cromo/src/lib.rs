@@ -1,5 +1,5 @@
 //! CromoFS: a log-structured filesystem for continuous video recording on
-//! managed flash. See `DESIGN.md` at the repository root.
+//! managed flash. See `SPEC.md` at the repository root.
 
 pub mod dev;
 pub mod index;

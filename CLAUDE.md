@@ -6,9 +6,9 @@ A filesystem for continuous video recording on managed flash (formerly VFFS, Vid
 
 CromoFS is intended for continuous video recording (CVR) workloads, where video is sequentially, continously recorded to managed flash, such as a microSD card.
 
-Design decisions and on-disk format: see `DESIGN.md`. Keep it updated when design changes.
+Specification (what is built, binding): `SPEC.md`; why: `RATIONALE.md`; how it is built and tested: `docs/implementation.md`; designs not yet built: `docs/proposals/`; unresolved: `docs/open-questions.md`. Keep them updated when the design changes; a proposal moves into `SPEC.md` when it is built.
 
-Implementation: Rust workspace (`crates/`). Target: Linux on ARM camera SoCs, but keep it portable — intended as an open-source community project. macOS is a dev platform (image files, raw `/dev/rdiskN`). Crash-consistency is validated with `SimDev` (simulated device with crash/torn-write injection) and property tests; see DESIGN.md §11.
+Implementation: Rust workspace (`crates/`). Target: Linux on ARM camera SoCs, but keep it portable — intended as an open-source community project. macOS is a dev platform (image files, raw `/dev/rdiskN`). Crash-consistency is validated with `SimDev` (simulated device with crash/torn-write injection) and property tests; see `docs/implementation.md`.
 
 ## Features / Goals
 
@@ -32,7 +32,7 @@ Implementation: Rust workspace (`crates/`). Target: Linux on ARM camera SoCs, bu
 + Metrics / alerts when blocks are failing
 + Full-disk encryption
 + Redundancy (e.g. forward error correction / block codes / fountain/raptor codes) against bad blocks
-+ More codecs (after the first implementation): Opus audio; VP8/VP9/AV1/AV2 video (see DESIGN.md §11, Later)
++ More codecs (after the first implementation): Opus audio; VP8/VP9/AV1/AV2 video (see docs/implementation.md, Milestones, Later)
 + Support for multiple resolution tiers, each with separate "partition" (perhaps better as two instannces of filesysteem)?
 
 ## Test Hardware

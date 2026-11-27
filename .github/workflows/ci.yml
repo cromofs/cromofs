@@ -20,7 +20,7 @@ jobs:
       - run: cargo test --workspace
 
   crash-suite:
-    # More seeds of the randomized crash-injection tests (DESIGN.md §11).
+    # More seeds of the randomized crash-injection tests (docs/implementation.md).
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

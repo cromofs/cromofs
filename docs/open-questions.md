@@ -1,0 +1,14 @@
+# Open questions
+
+Not yet decided or measured. Questions specific to a proposal are in that proposal.
+
+- **AU size of the test card**: `mkfs` default 4 MiB until measured, by reading `preferred_erase_size` on Linux or by timing.
+- **SD cache on target kernels**: does the kernel enable it, and do flushes reach the card? Verify with a trace or the power-cut rig.
+- **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`, and players align audio to video by wall time (SPEC §9). Still open:
+  - `ingest` invents timestamps from `--fps` (Annex B has none). Take real ones instead: from the recorder daemon (M4), or from a container or an ffprobe timestamp list.
+  - an end-to-end test with real VFR / drifting media (needs timestamped ingest).
+- **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). `cromo record` takes real pts/dts from a TS feed; B-frames (pts ≠ dts) are stored as given (`dts_delta`) but not yet tested end to end.
+- **Index build time** on large cards (SPEC §7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
+- **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
+- **Disabling the card cache via CMD49**: a later experiment.
+- **v2**: protected/event clips (copy to a separate log), encryption (designed in [proposal 009](proposals/009-encryption.md); milestone M5), pooled logs with guaranteed retention (designed in [proposal 005](proposals/005-pooled-zones.md)), FEC parity segments, kernel module.

@@ -2,8 +2,8 @@
 
 A log-structured filesystem for continuous video recording (CVR) on microSD and other managed flash: circular logs aligned to the card's allocation units, ~1× write amplification, no mutable metadata, power-cut safe, binary-search playback.
 
-- Design and on-disk format: [`DESIGN.md`](DESIGN.md)
-- Project site: [`site/index.html`](site/index.html)
+- Specification and on-disk format: [`SPEC.md`](SPEC.md); rationale: [`RATIONALE.md`](RATIONALE.md); proposals: [`docs/proposals/`](docs/proposals/README.md)
+- Project site: [`site/index.html`](www/index.html)
 
 **Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. Playback is the application's: `cromo::Playhead` returns a track's frames in decode order by time, with trick play and live follow, for MSE, Media over QUIC or WebRTC. M4 is done: raw-device I/O on Linux, a recorder daemon (`cromo record`; a 24 h soak passed on the test card), card health (`cromo health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
 

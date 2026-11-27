@@ -1,4 +1,4 @@
-//! Finding a log's head at mount (DESIGN.md §7.2). Read-only.
+//! Finding a log's head at mount (SPEC.md §7.2). Read-only.
 
 use cromo_format::SegHeader;
 

@@ -1,6 +1,6 @@
 //! Media helpers for CromoFS producers and readers. CromoFS itself is codec
 //! agnostic; these define the payload conventions used by the tools
-//! (DESIGN.md §3.2 "Payload conventions"):
+//! (SPEC.md §3.2 "Payload conventions"):
 //!
 //! - video `avc1` / `hvc1`: samples are NAL units with 4-byte length
 //!   prefixes; extradata is the `avcC` / `hvcC` record.

@@ -1,4 +1,4 @@
-//! Write path and commit (DESIGN.md §5–§7).
+//! Write path and commit (SPEC.md §5–§7).
 //!
 //! [`Recorder`] owns a volume and one [`LogWriter`] per log. Producers call
 //! [`Recorder::append`]; [`Recorder::commit`] pads every log to the pad unit,
@@ -812,7 +812,7 @@ fn dir_every_for(want: u16, seg_size: u32) -> u16 {
 // Recorder
 // ---------------------------------------------------------------------------
 
-/// Owns a volume for writing. Single-threaded (DESIGN.md §5 threading v1).
+/// Owns a volume for writing. Single-threaded (SPEC.md §5 threading v1).
 pub struct Recorder<D: BlockDev> {
     vol: Volume<D>,
     logs: Vec<LogWriter>,

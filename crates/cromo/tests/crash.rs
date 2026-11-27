@@ -1,4 +1,4 @@
-//! Crash-consistency tests (DESIGN.md §1 invariants, §11 test strategy).
+//! Crash-consistency tests (SPEC.md §1 invariants; docs/implementation.md, test strategy).
 //!
 //! A random workload of appends, commits, track changes, clean reopens and
 //! crashes runs against `SimDev`. After every crash the log contents must

@@ -1,4 +1,4 @@
-//! Block device abstraction (DESIGN.md §11).
+//! Block device abstraction (docs/implementation.md).
 
 use std::fs::{File, OpenOptions};
 use std::io;
