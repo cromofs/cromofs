@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Recorder end to end (M4): encode a 40 s MPEG-TS with two video tiers and
-# AAC, replay it in real time (`ffmpeg -re -c copy`) into `vffs record`, then
+# AAC, replay it in real time (`ffmpeg -re -c copy`) into `cromo record`, then
 # export every stream and check that each video frame and audio packet is
 # bit-identical to the source, with the source's timing.
 #
@@ -12,8 +12,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=${1:-$(mktemp -d)}
 mkdir -p "$work"
 cd "$work"
-cargo build -q --release --manifest-path "$root/Cargo.toml" -p vffs-cli
-V="$root/target/release/vffs"
+cargo build -q --release --manifest-path "$root/Cargo.toml" -p cromo-cli
+V="$root/target/release/cromo"
 target=${2:-t.img}
 ff() { ffmpeg -hide_banner -loglevel error -y "$@"; }
 md5s() { ffmpeg -hide_banner -v error "$@" -f framemd5 - | grep -v '^#' | awk -F, '{print $6}'; }
@@ -41,7 +41,7 @@ check() { # NAME GOT WANT
 "$V" export "$target" --log 0 --at "$t0" --duration 60 -o sub.mp4 >/dev/null
 md5s -i src.ts -map 0:v:0 >src-main.md5
 md5s -i src.ts -map 0:v:1 >src-sub.md5
-# TS carries AAC with ADTS headers; MP4 (and VFFS) store raw frames.
+# TS carries AAC with ADTS headers; MP4 (and CromoFS) store raw frames.
 md5s -i src.ts -map 0:a -c copy -bsf:a aac_adtstoasc >src-a.md5
 md5s -i main.mp4 -map 0:v >main.md5
 md5s -i sub.mp4 -map 0:v >sub.md5

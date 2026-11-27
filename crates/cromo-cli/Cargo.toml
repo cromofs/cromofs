@@ -1,0 +1,20 @@
+[package]
+name = "cromo-cli"
+description = "CromoFS command-line tools: mkfs, info, dump, ingest, export, record, health."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cromo"
+path = "src/main.rs"
+
+[dependencies]
+cromo.workspace = true
+cromo-format.workspace = true
+cromo-media.workspace = true
+cromo-health.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+libc.workspace = true

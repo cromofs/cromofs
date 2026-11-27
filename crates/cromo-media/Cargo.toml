@@ -1,0 +1,13 @@
+[package]
+name = "cromo-media"
+description = "CromoFS media helpers: H.264/H.265 Annex B and AAC ADTS parsing and writing, MPEG-TS demuxing. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,10 +1,10 @@
-# vffs
+# CromoFS
 
-Video Flash Filesystem
+A filesystem for continuous video recording on managed flash (formerly VFFS, Video Flash Filesystem). Crates and commands are `cromo`; the filesystem type is `cromofs`.
 
 ## Overview
 
-VFFS is intended for continuous video recording (CVR) workloads, where video is sequentially, continously recorded to managed flash, such as a microSD card.
+CromoFS is intended for continuous video recording (CVR) workloads, where video is sequentially, continously recorded to managed flash, such as a microSD card.
 
 Design decisions and on-disk format: see `DESIGN.md`. Keep it updated when design changes.
 
@@ -25,7 +25,7 @@ Implementation: Rust workspace (`crates/`). Target: Linux on ARM camera SoCs, bu
 + Variable GOP sizes: ~4 s typical, 8 s or more on static scenes; no fixed GOP assumed anywhere in the format
 + Reverse playback / trick play: index "fast-seek" P-frames (P-frames referencing only the GOP keyframe / long-term reference) as random-access points, so long GOPs remain seekable at ~1 s granularity
 + Audio support: audio is recorded only once, even when video is recorded at multiple resolutions (no duplicate audio per video tier)
-+ Playback in the browser (MSE, Media over QUIC, WebRTC): the library returns frames in decode order by time (`vffs::Playhead`); containers, packetization and A/V muxing belong to the application, not VFFS
++ Playback in the browser (MSE, Media over QUIC, WebRTC): the library returns frames in decode order by time (`cromo::Playhead`); containers, packetization and A/V muxing belong to the application, not CromoFS
 
 ## Later Features / Stretch Goals
 
@@ -46,9 +46,9 @@ Micron i300 256GB industrial microSDXC (MTSD256AKC7MS-1WT), identified by CSD C_
 + CMD20 (speed class control) supported per SCR CMD_SUPPORT; SD spec 6.x (macOS misreports as 3.0)
 + DATA_STAT_AFTER_ERASE = 0 (erased reads as 0x00); built-in SPO protection, wear leveling, LDPC
 + AU size not in datasheet — read SSR on Linux (`preferred_erase_size`) and/or measure
-+ Health: CMD56 arg 0x110005FB → 512B block, header "MEBU", byte 8 = QLC % life used, byte 9 = SLC % used. Linux-only (MMC_IOC_CMD). **At 100% the card goes permanently read-only** — VFFS must degrade to read-only playback gracefully.
++ Health: CMD56 arg 0x110005FB → 512B block, header "MEBU", byte 8 = QLC % life used, byte 9 = SLC % used. Linux-only (MMC_IOC_CMD). **At 100% the card goes permanently read-only** — CromoFS must degrade to read-only playback gracefully.
 
 ## Inspiration
 
 - LogFS
-- F2FS (suffers when nearly full, the typical condition for VFFS)
+- F2FS (suffers when nearly full, the typical condition for CromoFS)

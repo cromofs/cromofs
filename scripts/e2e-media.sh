@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end media round trip: make H.264 + AAC and H.265 clips with ffmpeg
-# (variable GOPs, no B-frames), ingest them into a VFFS image, export time
+# (variable GOPs, no B-frames), ingest them into a CromoFS image, export time
 # ranges through the playhead as raw streams (Annex B, ADTS), and check that
 # every decoded video frame and every audio packet is bit-identical to the
 # source and starts at the right random-access point.
@@ -15,8 +15,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=${1:-$(mktemp -d)}
 mkdir -p "$work"
 cd "$work"
-cargo build -q --release --manifest-path "$root/Cargo.toml" -p vffs-cli
-V="$root/target/release/vffs"
+cargo build -q --release --manifest-path "$root/Cargo.toml" -p cromo-cli
+V="$root/target/release/cromo"
 ff() { ffmpeg -hide_banner -loglevel error -y "$@"; }
 md5s() { ffmpeg -hide_banner -v error "$@" -f framemd5 - | grep -v '^#' | awk -F, '{print $6}'; }
 

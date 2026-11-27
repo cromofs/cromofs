@@ -1,48 +1,48 @@
-# VFFS — Video Flash Filesystem
+# CromoFS
 
 A log-structured filesystem for continuous video recording (CVR) on microSD and other managed flash: circular logs aligned to the card's allocation units, ~1× write amplification, no mutable metadata, power-cut safe, binary-search playback.
 
 - Design and on-disk format: [`DESIGN.md`](DESIGN.md)
 - Project site: [`site/index.html`](site/index.html)
 
-**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. Playback is the application's: `vffs::Playhead` returns a stream's frames in decode order by time, with trick play and live follow, for MSE, Media over QUIC or WebRTC. M4 is done: raw-device I/O on Linux, a recorder daemon (`vffs record`; a 24 h soak passed on the test card), card health (`vffs health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
+**Status:** early development. Milestones M1 (write path, commit, crash recovery) and M2 (time index, clock epochs, seek and RAP iteration, H.264/H.265/AAC ingest and export) are done, verified by randomized crash-injection tests and a bit-exact ffmpeg round trip. Playback is the application's: `cromo::Playhead` returns a stream's frames in decode order by time, with trick play and live follow, for MSE, Media over QUIC or WebRTC. M4 is done: raw-device I/O on Linux, a recorder daemon (`cromo record`; a 24 h soak passed on the test card), card health (`cromo health`, Micron CMD56), and directory records that make a cold index build about 128× cheaper.
 
 ## Build
 
 ```sh
 cargo build --release
 cargo test                                   # includes 100 crash-injection seeds
-VFFS_SEEDS=5000 cargo test --release -p vffs --test crash   # more seeds
+CROMO_SEEDS=5000 cargo test --release -p cromo --test crash   # more seeds
 scripts/e2e-media.sh                         # ffmpeg round trip (needs ffmpeg with x264/x265)
 ```
 
 ## Usage
 
 ```sh
-vffs mkfs vol.img --size 1G            # image file
-vffs mkfs /dev/mmcblk0 --force         # device (destroys contents)
-vffs mkfs /dev/mmcblk0 --dry-run       # show layout only
+cromo mkfs vol.img --size 1G            # image file
+cromo mkfs /dev/mmcblk0 --force         # device (destroys contents)
+cromo mkfs /dev/mmcblk0 --dry-run       # show layout only
 
 # mkfs.<type> link: the binary run under that name acts as `mkfs`,
-# so `mkfs -t vffs /dev/mmcblk0 …` works too
-sudo ln -s "$(command -v vffs)" /usr/local/sbin/mkfs.vffs
-sudo mkfs.vffs -f /dev/mmcblk0
-vffs info vol.img
-vffs dump vol.img --log 0 [--seg N]
-vffs synth vol.img --log 1 --seconds 60 --bitrate 8M   # record a synthetic stream
+# so `mkfs -t cromofs /dev/mmcblk0 …` works too
+sudo ln -s "$(command -v cromo)" /usr/local/sbin/mkfs.cromofs
+sudo mkfs.cromofs -f /dev/mmcblk0
+cromo info vol.img
+cromo dump vol.img --log 0 [--seg N]
+cromo synth vol.img --log 1 --seconds 60 --bitrate 8M   # record a synthetic stream
 
 # Real media: Annex B video (no B-frames) + optional AAC (ADTS)
 ffmpeg -i in.mp4 -c:v copy -bsf:v h264_mp4toannexb -an v.h264 -vn -c:a copy a.aac
-vffs ingest vol.img --video v.h264 --audio a.aac [--fps 30] [--start 2026-11-10T12:00:00Z]
-vffs ls vol.img                                        # streams, clock epochs, time ranges
-vffs export vol.img --at 2026-11-10T12:00:10Z --duration 30 -o clip.h264 --audio-out clip.aac
-vffs export vol.img --at end-60 -o last-minute.h264    # also: start, start+S; --epoch N
+cromo ingest vol.img --video v.h264 --audio a.aac [--fps 30] [--start 2026-11-10T12:00:00Z]
+cromo ls vol.img                                        # streams, clock epochs, time ranges
+cromo export vol.img --at 2026-11-10T12:00:10Z --duration 30 -o clip.h264 --audio-out clip.aac
+cromo export vol.img --at end-60 -o last-minute.h264    # also: start, start+S; --epoch N
 
 # Live recording from an MPEG-TS feed (encoder timestamps; two video tiers + AAC)
-ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | vffs record /dev/sdX --stats-file stats.jsonl
+ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | cromo record /dev/sdX --stats-file stats.jsonl
 
 # Card wear (Linux, native SD slot, root): Micron CMD56 health report
-vffs health /dev/mmcblk0
+cromo health /dev/mmcblk0
 
 ```
 

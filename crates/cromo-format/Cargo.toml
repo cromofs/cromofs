@@ -1,0 +1,15 @@
+[package]
+name = "cromo-format"
+description = "CromoFS on-disk format: fixed-layout structures, CRCs, encode/decode. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zerocopy.workspace = true
+crc32c.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -9,14 +9,14 @@
 # Usage: scripts/soak.sh DEVICE HOURS [MAIN_MBPS] [OUTDIR]
 #   e.g. scripts/soak.sh /dev/sde 24
 # Writes OUTDIR/{record.log,stats.jsonl,monitor.log}. Stop early with
-#   pkill -INT -f 'vffs record'   (commits and closes cleanly)
+#   pkill -INT -f 'cromo record'   (commits and closes cleanly)
 set -euo pipefail
 dev=$1
 hours=$2
 mbps=${3:-20}
-out=${4:-$HOME/vffs-soak-$(date +%Y%m%d-%H%M)}
+out=${4:-$HOME/cromo-soak-$(date +%Y%m%d-%H%M)}
 root=$(cd "$(dirname "$0")/.." && pwd)
-V="$root/target/release/vffs"
+V="$root/target/release/cromo"
 secs=$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')
 mkdir -p "$out"
 cd "$out"

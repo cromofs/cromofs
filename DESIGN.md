@@ -1,4 +1,4 @@
-# VFFS Design
+# CromoFS Design
 
 Status: **implementation spec, v1**. Goals live in `CLAUDE.md`; this file records the design, decisions and rationale. Sections marked *(v2)* are out of scope for the first implementation; the format reserves room for them.
 
@@ -28,7 +28,7 @@ Status: **implementation spec, v1**. Goals live in `CLAUDE.md`; this file record
 
 ## 1. Model
 
-VFFS is a **set of circular logs on a raw block device**, not a general-purpose filesystem.
+CromoFS is a **set of circular logs on a raw block device**, not a general-purpose filesystem.
 
 - Space is reclaimed only by overwriting the oldest segment. There is **no garbage collection, no compaction, no allocation map**.
 - There is **no mutable metadata**: no checkpoint, journal, or inode table. All state is derived at mount time from self-describing segment headers and records. Directory records (§7.5) only shorten that derivation: they are ordinary append-only records, written once, and readers may ignore them.
@@ -42,7 +42,7 @@ These are what the tests (§11) must check.
 - **I2** Recovery never yields a record that was not written in that form (checked by CRCs, the `prev_crc` chain, `seg_seq` and `vol_uuid`).
 - **I3** Per log, the recovered records appear in write order: a subsequence of what was written. Uncommitted records may survive a crash partially and with gaps, never out of order.
 
-`crates/vffs/tests/crash.rs` checks I1–I3, I5 and I6 over randomized workloads with crashes, both between operations and mid-operation (a power cut after N device writes). After every crash it also checks the segment index and time lookups (§8–§9) against a brute-force scan. It also has a deterministic test for stale records resurrected after a resume (§7.2).
+`crates/cromo/tests/crash.rs` checks I1–I3, I5 and I6 over randomized workloads with crashes, both between operations and mid-operation (a power cut after N device writes). After every crash it also checks the segment index and time lookups (§8–§9) against a brute-force scan. It also has a deterministic test for stale records resurrected after a resume (§7.2).
 - **I4** No byte of committed data is rewritten until its segment is reclaimed.
 - **I5** Every device write is `P`-aligned and goes either to the log's open segment, at or after the previous write offset, or to the summary block of a segment the log closed earlier (§6, deferred summaries).
 - **I6** Mount and all read paths perform no writes.
@@ -68,7 +68,7 @@ These are what the tests (§11) must check.
 
 | Off | Field | Type | Notes |
 |---|---|---|---|
-| 0 | magic | u32 | `"VFSB"` |
+| 0 | magic | u32 | `"A0SB"` |
 | 4 | crc | u32 | CRC32C of bytes 8..4095 |
 | 8 | version | u16 | 1 |
 | 10 | nlogs | u16 | ≤ 8 |
@@ -82,7 +82,7 @@ These are what the tests (§11) must check.
 | 56 | created_ns | u64 | |
 | 64 | logs[8] | 64 B each | `log_id u16, rsvd u16, first_seg u32, nsegs u32, rsvd u32, name [u8;48]` |
 
-All integers are little-endian. Structs are fixed-layout (`#[repr(C)]` with `zerocopy`), and every header is CRC32C-checked.
+Every magic begins with the bytes `41 30` ("A0"): 0x4130, as in 4130 chromoly steel, so a CromoFS structure is recognizable in any hex dump. All integers are little-endian. Structs are fixed-layout (`#[repr(C)]` with `zerocopy`), and every header is CRC32C-checked.
 
 ## 3. Segment format
 
@@ -97,7 +97,7 @@ The data area is `[4 KiB, S − 4 KiB)`. Records are 8-byte aligned. The writer 
 
 | Off | Field | Type | Notes |
 |---|---|---|---|
-| 0 | magic | u32 | `"VFSG"` |
+| 0 | magic | u32 | `"A0SG"` |
 | 4 | crc | u32 | CRC32C of bytes 8..4095 |
 | 8 | version | u16 | |
 | 10 | log_id | u16 | |
@@ -123,7 +123,7 @@ The record header is 64 bytes:
 
 | Off | Field | Type | Notes |
 |---|---|---|---|
-| 0 | magic | u32 | `"VFRC"` |
+| 0 | magic | u32 | `"A0RC"` |
 | 4 | hdr_crc | u32 | CRC32C of bytes 8..63 |
 | 8 | seg_seq | u64 | Must equal the segment header's |
 | 16 | rec_idx | u32 | Sequential within the segment, starting at 0 |
@@ -139,13 +139,13 @@ The record header is 64 bytes:
 | 56 | payload_crc | u32 | CRC32C of this fragment's payload |
 | 60 | total_len | u32 | Full payload length (same in every fragment) |
 
-- **Payload**: one access unit (video frame or audio frame) or a STREAM_INFO blob. VFFS is codec-agnostic and never parses bitstreams.
+- **Payload**: one access unit (video frame or audio frame) or a STREAM_INFO blob. CromoFS is codec-agnostic and never parses bitstreams.
 - **ftype** comes from the producer, which takes it from encoder metadata:
   - `KEY`: IDR or keyframe
   - `SEEK_P`: references only the GOP keyframe or a long-term reference
   - `OTHER`: any other frame (audio frames use `OTHER`)
 - **STREAM_INFO** (`INFO`): `stream_id`, kind (video/audio/meta), codec fourcc, timebase, width/height or rate/channels, and extradata (avcC/hvcC/AudioSpecificConfig/OpusHead). It is written as the first records of **every** segment and again whenever the config changes. The encoded size is ≤ 2 KiB per stream.
-- **Payload conventions** (`vffs-media`; VFFS itself never looks inside payloads):
+- **Payload conventions** (`cromo-media`; CromoFS itself never looks inside payloads):
   - video `avc1` / `hvc1`: one access unit per record, as NAL units with 4-byte big-endian length prefixes (the MP4 sample format). Parameter sets live out of band in the extradata (`avcC` / `hvcC`); when they change, the producer writes a new STREAM_INFO. AUDs are dropped. pts and dts in a 90 kHz timebase.
   - audio `mp4a` (AAC): one raw AAC frame per record (no ADTS header); extradata is the AudioSpecificConfig; timebase = sample rate.
   - Opus (`Opus`, extradata = OpusHead) and VP8/VP9/AV1/AV2 video are reserved for a later milestone (see §11, Later); the tools don't ingest them yet.
@@ -155,7 +155,7 @@ The record header is 64 bytes:
 
 | Off | Field | Type |
 |---|---|---|
-| 0 | magic | u32 `"VFSM"` |
+| 0 | magic | u32 `"A0SM"` |
 | 4 | crc | u32 |
 | 8 | seg_seq | u64 |
 | 16 | t_last | i64 |
@@ -222,21 +222,21 @@ producers ──append(stream, ftype, pts, dts, wall_ns, bytes)──▶ LogWrit
   1. for each log: pad to `P`, then write the remaining buffer;
   2. issue a single `flush()`;
   3. advance each log's `durable_upto` (a `(seg_seq, rec_idx)` per log) and wake any waiters.
-- **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Producers hand frames over through a bounded channel. If the channel fills, the producer is told (it may drop or block); VFFS never silently drops frames.
+- **Threading (v1)**: one writer thread owns all `LogWriter`s and the coordinator. Producers hand frames over through a bounded channel. If the channel fills, the producer is told (it may drop or block); CromoFS never silently drops frames.
 - **Power-fail hook (optional)**: `power_fail()` stops new device writes immediately, makes one best-effort commit within a deadline, then refuses further writes.
 
-### Recorder (`vffs record`, M4) *(to be removed: replaced by `cromod`, below)*
+### Recorder (`cromo record`, M4) *(to be removed: replaced by `cromod`, below)*
 
 TS ingest is not part of the product interface; producers write frames to `cromod`. This section describes the current test recorder until `cromod` and its test client replace it (with `e2e-record.sh` and `soak.sh` ported to the client).
 
-A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream on stdin or a FIFO (ffmpeg or an encoder's TS output); `vffs-media::ts` demuxes it (PAT/PMT, PES with 33-bit PTS/DTS unwrapped). Video elementary streams map to logs in input order (default: the first to `main`, the second to `sub`); AAC goes to log 0.
+A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream on stdin or a FIFO (ffmpeg or an encoder's TS output); `cromo-media::ts` demuxes it (PAT/PMT, PES with 33-bit PTS/DTS unwrapped). Video elementary streams map to logs in input order (default: the first to `main`, the second to `sub`); AAC goes to log 0.
 
 - **Timestamps** are the encoder's pts/dts. **Wall time** follows the encoder clock from one anchor `(dts, system time)` shared by all streams, so it is smooth and A/V-consistent; when arrival drifts more than 2 s from the prediction (a clock step, a stalled encoder), the anchor resets, and a step back becomes a new clock epoch (§8).
 - **Ordering**: the TS muxer interleaves streams only roughly, so frames wait in a 1.5 s reorder buffer and reach each log in wall-time order. Later stragglers are clamped and counted (`late`).
 - **Commits** every `--commit-ms` (1 s) and after each keyframe. SIGINT/SIGTERM or end of input drains the buffer, commits and closes.
 - **Metrics**: every `--stats-secs`, a line on stderr and a JSON object to `--stats-file`: frames, bytes, write rate, host WAF, commits, flush latency p50/p99/max, resyncs, late frames, TS drops.
 
-`scripts/e2e-record.sh` replays a two-tier + AAC TS in real time into `vffs record` and checks every frame and audio packet bit-exact with the encoder's timing; `scripts/soak.sh` runs a long CBR feed with a monitor reading the live volume.
+`scripts/e2e-record.sh` replays a two-tier + AAC TS in real time into `cromo record` and checks every frame and audio packet bit-exact with the encoder's timing; `scripts/soak.sh` runs a long CBR feed with a monitor reading the live volume.
 
 ### Daemon (`cromod`) *(designed, not implemented)*
 
@@ -265,7 +265,7 @@ cvmeta = { log = "sub",   stream = 1, writers = ["cv"] }
 
 **Socket.** `/run/cromo/NAME.sock`, `SOCK_SEQPACKET` (the kernel keeps message boundaries), mode 0660, group `cromo-write`. The connecting process's uid/gid (`SO_PEERCRED`) is checked against each track's `writers`.
 
-**Protocol (v1).** Little-endian, each message a fixed header plus body. The protocol is the interface: producers in any language implement it directly, without linking VFFS.
+**Protocol (v1).** Little-endian, each message a fixed header plus body. The protocol is the interface: producers in any language implement it directly, without linking CromoFS.
 
 | Message | Body | Reply |
 |---|---|---|
@@ -396,7 +396,7 @@ Mount needs a superblock: the geometry (`S`, `P`), the log layout and the curren
 
 - **Cost**: none in I/O or wear. The header block is written anyway; the copy only fills bytes that are zero today. The writer already holds the superblock.
 - **Integrity**: the header CRC covers the copy. The copy's own `crc` field also checks, computed over its bytes 8..575 followed by zeros to 4095 (the superblock block is zero past 576), so a copy is validated exactly as SB0 is.
-- **Mount is unchanged**: it reads SB0/SB1 as before and never looks at `sb_copy`, and stays read-only (I6). Rebuilding is an explicit offline repair command (`vffs repair-sb`), the only tool besides `mkfs` that writes superblocks.
+- **Mount is unchanged**: it reads SB0/SB1 as before and never looks at `sb_copy`, and stays read-only (I6). Rebuilding is an explicit offline repair command (`cromo repair-sb`), the only tool besides `mkfs` that writes superblocks.
 
 **Finding a header without the geometry.** Segments start at multiples of `S` from the start of the device, and SB0 is segment 0, so the first log segment is at offset `S`. For each candidate `S` (powers of two, 64 KiB to 256 MiB: 13 candidates), read the 4 KiB at `k·S` for k = 1, 2, … up to a few probes, plus the same from the end of the device (the last log's segments, before SB1). A valid header (magic, CRC) with a valid `sb_copy` is a candidate superblock.
 
@@ -422,12 +422,12 @@ Wall clock is not monotonic: the RTC can reset, NTP can step, the clock can be s
   - a forward jump > 60 s sets `CLOCK_DISCONT`.
 
   Inside an epoch, `t_key` never decreases. Equivalently, `t_key` decreases exactly when the epoch increments, so records don't store the epoch: recovery and indexing count the decreases. The first segment of a never-written log has `t_first = i64::MIN`.
-- **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, epoch_last, t_first, t_last, has_summary)` ordered by `seg_seq` (`vffs::LogIndex`). Epochs form contiguous runs, the **epoch spans**: `(epoch, first entry, last entry, t_start, t_end)`. A segment where the clock stepped back belongs to two spans. Each span is binary-searchable by `t_first`.
+- **The segment index** is in RAM: `(seg_idx, seg_seq, epoch, epoch_last, t_first, t_last, has_summary)` ordered by `seg_seq` (`cromo::LogIndex`). Epochs form contiguous runs, the **epoch spans**: `(epoch, first entry, last entry, t_start, t_end)`. A segment where the clock stepped back belongs to two spans. Each span is binary-searchable by `t_first`.
 - **Lookup** returns **all** matches (one per epoch covering t), ordered by `seg_seq`. Presentation decides how to show them; a [`Playhead`](#playhead) takes the latest unless given an epoch.
 
 ## 9. Read path
 
-### API (`vffs::LogReader`, M2)
+### API (`cromo::LogReader`, M2)
 
 ```rust
 let vol = Volume::open(dev)?;
@@ -446,7 +446,7 @@ let info = rd.stream_info(rap.pos, stream);                 // config in effect 
 
 Positions (`Pos`) are `(seg_seq, offset)`, which is stable and ordered. Everything returning frames re-validates `seg_seq`, so reclaimed segments read as holes, never as wrong data. If a reclaimed RAP leaves no RAP at or before `t` (ring tail), `find_time` returns the first one after `t` in the same epoch.
 
-### Playhead (`vffs::Playhead`)
+### Playhead (`cromo::Playhead`)
 
 The API for players and transports: a **playhead** on one stream of one log returns its frames in decode order (`LogFrame`: stream, frame type, pts/dts, wall time `t_key`, epoch, `clock_discont`, payload), plus `lead_in` and `config_changed`. It holds only a position, and each call borrows a `LogReader`, so the reader can be refreshed between calls.
 
@@ -464,7 +464,7 @@ a.seek_time(&rd, Some(first.frame.epoch), first.frame.t_key);
 - `next(rd)` returns the stream's frames in log order (`frames(rd)` is the same thing as an iterator). `clock_discont` marks clock steps, and the epoch changes where the clock stepped back. `config_changed` marks a `KEY` whose configuration differs from the previous `KEY`'s; `stream_info()` gives the configuration at the last frame read.
 - **Live**: at the end of the reader's index, `next` returns `None`. After `LogReader::refresh` it continues after its last frame, skipping anything the ring reclaimed in the meantime.
 
-### AdaptivePlayhead (`vffs::AdaptivePlayhead`) *(designed, not implemented)*
+### AdaptivePlayhead (`cromo::AdaptivePlayhead`) *(designed, not implemented)*
 
 One camera recorded at several resolutions, played as one stream that uses the best resolution available, within a limit the application sets. Each resolution tier is a **rendition**: a `(log, stream)` video stream. Today that means log 1 (HD) and log 0 (SD). The HD ring is shorter, so older recording exists only in SD. With motion-gated recording (the recorder writes HD only while there is motion; a recorder feature, not yet built), HD also has gaps. An `AdaptivePlayhead` drives one `Playhead` per rendition and switches between them at random-access points. It does not handle audio: audio is recorded once (§4), so the application plays it with its own `Playhead`, aligned by `t_key`.
 
@@ -539,14 +539,14 @@ The oldest segment may start with fragments or mid-GOP frames whose keyframe has
 
 ### Playback is the application's
 
-Playback targets browsers: Media Source Extensions, Media over QUIC, or WebRTC. Each wants something different (fMP4 segments, per-frame objects, RTP packets), and what they share is frames in decode order with timing and codec configuration. So the library stops at frames ([`Playhead`](#playhead)); containers, packetization and A/V alignment belong to the application. There is no MP4 code and no file view. `vffs export` writes raw streams (Annex B, ADTS) through the playhead, for checking recordings.
+Playback targets browsers: Media Source Extensions, Media over QUIC, or WebRTC. Each wants something different (fMP4 segments, per-frame objects, RTP packets), and what they share is frames in decode order with timing and codec configuration. So the library stops at frames ([`Playhead`](#playhead)); containers, packetization and A/V alignment belong to the application. There is no MP4 code and no file view. `cromo export` writes raw streams (Annex B, ADTS) through the playhead, for checking recordings.
 
 ## 10. Health and failure handling
 
-- **Micron CMD56** (`vffs-health`; `arg 0x110005FB`, Linux `MMC_IOC_CMD`, needs a native SD host and `CAP_SYS_RAWIO`): read the 512-byte block, check the header `"MEBU"`, then byte 8 = QLC % used and byte 9 = SLC % used.
+- **Micron CMD56** (`cromo-health`; `arg 0x110005FB`, Linux `MMC_IOC_CMD`, needs a native SD host and `CAP_SYS_RAWIO`): read the 512-byte block, check the header `"MEBU"`, then byte 8 = QLC % used and byte 9 = SLC % used.
   - **Levels:** the more worn area decides; warn at 80%, critical at 95%, read-only at 100%.
   - **Vendor check:** the query is sent only to cards with MID 0x09 (Micron) unless forced, since CMD56 arguments are vendor-specific. Other vendors can be added.
-  - **Where to see it:** `vffs health DEV` prints it. `vffs record` polls it at startup and hourly (`--health-secs`) and adds it to the stats lines.
+  - **Where to see it:** `cromo health DEV` prints it. `cromo record` polls it at startup and hourly (`--health-secs`) and adds it to the stats lines.
   - **On the test card** (native slot): 0% QLC and 0% SLC after the 24 h soak (about 1 full-card write of 960).
 - **Write-protect or `WP_VIOLATION` error**: the volume becomes read-only. Stop recording, alert, and keep serving playback.
 - **Metrics**:
@@ -564,13 +564,13 @@ Playback targets browsers: Media Source Extensions, Media over QUIC, or WebRTC. 
 
 ```
 crates/
-  vffs-format   on-disk structs (zerocopy), CRC32C, encode/decode; no I/O
-  vffs          BlockDev trait, Volume, LogWriter, CommitCoordinator, mount/recovery, index, readers;
-                `vffs::sim` (feature `sim`): SimDev, in-memory device with a crash/fault model
-  vffs-media    H.264/H.265 Annex B and AAC ADTS, parsing and writing; avcC/hvcC; MPEG-TS demux; no I/O
-  vffs-cli      mkfs, info, dump, synth, ls (index), ingest, export (raw streams), record, health; verify (fsck) later.
+  cromo-format   on-disk structs (zerocopy), CRC32C, encode/decode; no I/O
+  cromo          BlockDev trait, Volume, LogWriter, CommitCoordinator, mount/recovery, index, readers;
+                `cromo::sim` (feature `sim`): SimDev, in-memory device with a crash/fault model
+  cromo-media    H.264/H.265 Annex B and AAC ADTS, parsing and writing; avcC/hvcC; MPEG-TS demux; no I/O
+  cromo-cli      mkfs, info, dump, synth, ls (index), ingest, export (raw streams), record, health; verify (fsck) later.
                 Multi-call: run as `mkfs.<type>` (a link), it acts as `mkfs`, so `mkfs -t <type>` works
-  vffs-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
+  cromo-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
 ```
 
 ### BlockDev trait
@@ -614,13 +614,13 @@ Optional fault modes:
 
 | | Scope | Done when |
 |---|---|---|
-| M0 ✅ | Workspace, `vffs-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
+| M0 ✅ | Workspace, `cromo-format`, `SimDev`, `FileDev`, `mkfs`/`info`/`dump` | Format round-trips; fuzzers run |
 | M1 ✅ | `LogWriter`, `CommitCoordinator`, fragmentation, mount/recovery, bad-segment abandon | Crash property tests pass for I1–I6 over many laps |
 | M2 ✅ | Segment index, epochs, seek, RAP iterators, `ingest` (H.264/H.265 Annex B + AAC; other codecs deferred to Later) and `export` (then fMP4; now raw streams through the playhead) | Ingest an ffmpeg-made file, then export and play at a chosen time (`scripts/e2e-media.sh`: frames and audio packets bit-identical) |
-| M3 *(removed)* | `vffs-fuse` with an fMP4 by-time view and optional audio | Done and later dropped: browser playback (MSE, MoQ, WebRTC) needs frames, not files, so playback is the application's (§9) and the library ends at `Playhead` |
-| M4 ✅ | `RawDev` on the real card, `vffs-health`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `vffs record` (bit-exact on the card through a USB reader). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. `vffs-health` works in a native slot (`vffs health`, recorder stats). Directories (§7.5) cut cold index builds by about 128×. Native slot (ARM camera SoC, write-back cache): flush p50 0.2 ms, max 6 ms; a cold open of 10.7k segments in 0.48 s instead of 17.2 s; on a physical card pull mid-recording, everything committed before the last ~1.5–2 s (commit interval plus reorder hold) survived and recording resumed on reinsert. That test found stale summaries after a reformat, now bound to their header CRC (§3.3) |
+| M3 *(removed)* | `cromo-fuse` with an fMP4 by-time view and optional audio | Done and later dropped: browser playback (MSE, MoQ, WebRTC) needs frames, not files, so playback is the application's (§9) and the library ends at `Playhead` |
+| M4 ✅ | `RawDev` on the real card, `cromo-health`, a minimal recorder daemon | 24 h soak on the card with WAF and flush metrics. Done: `O_DIRECT` on Linux, `cromo record` (bit-exact on the card through a USB reader). 24 h soak passed (`/dev/sde`, USB reader): 1080p 20 Mb/s + 360p 2 Mb/s + AAC, 236.5 GB written at 2.9 MB/s, host WAF 1.0064, 5,184,000 video and 4,050,001 audio frames with 0 resyncs, late frames or drops, `main` wrapped (≈15,700 segments reclaimed), and 123/123 live-volume decodes clean; flush latency is not meaningful through a write-through reader. `cromo-health` works in a native slot (`cromo health`, recorder stats). Directories (§7.5) cut cold index builds by about 128×. Native slot (ARM camera SoC, write-back cache): flush p50 0.2 ms, max 6 ms; a cold open of 10.7k segments in 0.48 s instead of 17.2 s; on a physical card pull mid-recording, everything committed before the last ~1.5–2 s (commit interval plus reorder hold) survived and recording resumed on reinsert. That test found stale summaries after a reformat, now bound to their header CRC (§3.3) |
 | M5 *(v2)* | Encryption (§13): `ENCRYPTED` bit, `WRAP` records, per-AU AES-128-GCM with HPKE-wrapped keys; a browser player (WebCrypto + MSE) | Crash property tests also assert that no (key, nonce) pair repeats, across resumes and laps; flipping a byte of any frame or of its associated header fields fails decryption, while recovery and indexing still work without keys; an encrypted clip plays and seeks in Chrome, Firefox, Safari (macOS) and iOS Safari 17.1+, from the camera on a LAN with no cloud access |
-| Later | More codecs in `vffs-media`, `ingest` and `export`: Opus audio (extradata OpusHead, 48 kHz timebase) and VP8/VP9/AV1/AV2 video (extradata `vpcC` / `av1C`, as in MP4; AV2 once its binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to VFFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and decodes from the export |
+| Later | More codecs in `cromo-media`, `ingest` and `export`: Opus audio (extradata OpusHead, 48 kHz timebase) and VP8/VP9/AV1/AV2 video (extradata `vpcC` / `av1C`, as in MP4; AV2 once its binding is final). Map keyframes to `KEY` and frames that reference only the keyframe (e.g. AV1 with a single reference to it) to `SEEK_P`. No on-disk format change: payloads stay opaque to CromoFS | Each codec round-trips bit-exactly through `scripts/e2e-media.sh` and decodes from the export |
 
 ## 12. Open questions
 
@@ -629,12 +629,12 @@ Optional fault modes:
 - **Irregular frame timing** (clock drift, an overloaded system dropping or delaying frames, variable frame rate): the format and index assume no period. Every record carries its own pts/dts and wall time `t_key`; lookup is by `t_key`, and players align audio to video by wall time (§9). Still open:
   - `ingest` invents timestamps from `--fps` (Annex B has none). Take real ones instead: from the recorder daemon (M4), or from a container or an ffprobe timestamp list.
   - an end-to-end test with real VFR / drifting media (needs timestamped ingest).
-- **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). `vffs record` takes real pts/dts from a TS feed; B-frames (pts ≠ dts) are stored as given (`dts_delta`) but not yet tested end to end.
+- **Ingest timestamps**: `ingest` takes Annex B without timestamps, so it assumes constant fps and no B-frames (pts = dts). `cromo record` takes real pts/dts from a TS feed; B-frames (pts ≠ dts) are stored as given (`dts_delta`) but not yet tested end to end.
 - **Index build time** on large cards (§7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
 - **AdaptivePlayhead** (§9):
   - **Cross-log time ordering**: epochs don't match across logs, so wall time is ambiguous at times one log saw a clock step and another didn't. One fix is a volume-wide commit sequence in each segment header, so a frame's place in the volume's write order is known across logs. This is a format change; is it worth it, or is "don't switch at ambiguous times" enough?
   - **`max_gap`**: 2 s is a guess. It must be larger than the longest normal frame interval (low-fps static scenes) and smaller than the shortest motion-gated gap.
-  - **Motion-gated recording** in `vffs record`: write HD only during motion. Each HD run must start on a keyframe: request an IDR from the encoder, or keep a pre-roll buffer of HD from the last keyframe so the start of the motion isn't lost. How the target encoders report motion and accept keyframe requests is still to find out.
+  - **Motion-gated recording** in `cromo record`: write HD only during motion. Each HD run must start on a keyframe: request an IDR from the encoder, or keep a pre-roll buffer of HD from the last keyframe so the start of the motion isn't lost. How the target encoders report motion and accept keyframe requests is still to find out.
   - **Same camera**: `auto` assumes all video streams on the volume show the same scene. A multi-camera volume would need a rendition group in `INFO`.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.
@@ -681,7 +681,7 @@ Padding frame sizes would hide activity at a bandwidth cost; it's left out of v2
   - from the record header: `stream_id`, `ftype`, `pts`, `dts_delta`, `t_key`, `total_len`, `CLOCK_DISCONT`.
 
   A frame can't be moved to another time, stream or log, or have its type changed, without the tag failing. Fragment fields (`len`, `flags` other than `CLOCK_DISCONT`, chain CRCs) are excluded, since they differ between an AU's fragments.
-- **HPKE** (RFC 9180): base mode, `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-128-GCM`. The HPKE `info` is `"vffs-v2-wrap"`, then `vol_uuid`, `log_id`, `seg_seq` and the `WRAP` record's `rec_idx`. A wrapped key therefore opens only at its own place on the card.
+- **HPKE** (RFC 9180): base mode, `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-128-GCM`. The HPKE `info` is `"cromofs-v2-wrap"`, then `vol_uuid`, `log_id`, `seg_seq` and the `WRAP` record's `rec_idx`. A wrapped key therefore opens only at its own place on the card.
 
   P-256 and AES-GCM were chosen because browsers implement them natively in WebCrypto (ECDH P-256, HKDF and AES-GCM in every engine). Camera SoCs with ARMv8 crypto instructions run AES-GCM at far more than the card's write rate.
 - **Cost.** 16 B per frame: about 1.7 KB/s for two 30 fps video streams plus AAC, or 0.1% at 16 Mb/s. Also one `WRAP` record (about 170 B for one viewer) and one ECDH per viewer per segment, every ~2 s at 16 Mb/s.
@@ -776,7 +776,7 @@ Things to note:
   - at offset 832: `rec_cum_ns u64`;
   - at offset 840, 16 bytes: the log's policy at the time of writing (`class u8`, `rsvd u8`, `min_zones u16`, `weight u32`, `retain_ns u64`).
 
-  The policy is recorder configuration (`vffs_recorder_set_policy`, `vffs record --retain sub=30d`), so changing it needs no `mkfs`. It is stored in every header so that a restarted writer without configuration keeps the last policy, and so that tools can report it.
+  The policy is recorder configuration (`retain` in the `cromod` config, §5), so changing it needs no `mkfs`. It is stored in every header so that a restarted writer without configuration keeps the last policy, and so that tools can report it.
 - **Zone base.** In a zone that log L entered with `seg_seq = b`, the segment at offset `k` is live for L only if it is `CUR` for L with `seg_seq == b + k`. This replaces the v1 live window `(head_seq − n, head_seq]` (§7.3), which assumed a fixed `n`. It is stricter: every live segment's seq follows from its zone's base. The writer advances offset and seq together, as now, including on abandonment.
 
 ### Mount and recovery

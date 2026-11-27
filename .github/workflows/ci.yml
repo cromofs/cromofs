@@ -25,9 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p vffs --test crash
+      - run: cargo test -p cromo --test crash
         env:
-          VFFS_SEEDS: "1000"
+          CROMO_SEEDS: "1000"
 
   msrv:
     runs-on: ubuntu-24.04
@@ -44,13 +44,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
-      - run: cargo build --release -p vffs-cli --target aarch64-unknown-linux-musl
+      - run: cargo build --release -p cromo-cli --target aarch64-unknown-linux-musl
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
       - uses: actions/upload-artifact@v4
         with:
-          name: vffs-aarch64-linux-musl
-          path: target/aarch64-unknown-linux-musl/release/vffs
+          name: cromo-aarch64-linux-musl
+          path: target/aarch64-unknown-linux-musl/release/cromo
 
   macos:
     runs-on: macos-14
