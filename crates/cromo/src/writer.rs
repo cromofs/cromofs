@@ -817,6 +817,8 @@ pub struct Recorder<D: BlockDev> {
     vol: Volume<D>,
     logs: Vec<LogWriter>,
     read_only: bool,
+    /// Set by `power_fail`: no device writes until `resume`.
+    halted: bool,
 }
 
 impl<D: BlockDev> Recorder<D> {
@@ -825,7 +827,7 @@ impl<D: BlockDev> Recorder<D> {
         let logs = (0..vol.superblock().logs.len() as u16)
             .map(|id| LogWriter::recover(&vol, id, &cfg))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Recorder { vol, logs, read_only: false })
+        Ok(Recorder { vol, logs, read_only: false, halted: false })
     }
 
     pub fn volume(&self) -> &Volume<D> {
@@ -838,6 +840,22 @@ impl<D: BlockDev> Recorder<D> {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Whether [`Recorder::power_fail`] has halted writing.
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Writes are refused when the card is read-only or after `power_fail`.
+    fn writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(Error::WriteProtected)
+        } else if self.halted {
+            Err(Error::Halted)
+        } else {
+            Ok(())
+        }
     }
 
     fn check<T>(&mut self, r: Result<T>) -> Result<T> {
@@ -854,10 +872,8 @@ impl<D: BlockDev> Recorder<D> {
 
     /// Register or update a track. Writes an INFO record if it changed.
     pub fn set_track(&mut self, log: u16, track_id: u8, info: TrackInfo) -> Result<()> {
-        let Recorder { vol, logs, read_only } = self;
-        if *read_only {
-            return Err(Error::WriteProtected);
-        }
+        self.writable()?;
+        let Recorder { vol, logs, .. } = self;
         let l = logs.get_mut(log as usize).ok_or_else(|| Error::InvalidArgument(format!("no log {log}")))?;
         let r = l.set_track(vol.dev(), track_id, info);
         self.check(r)
@@ -866,10 +882,8 @@ impl<D: BlockDev> Recorder<D> {
     /// Append a frame. Returns where its first fragment went; it is durable
     /// after the next successful [`Recorder::commit`].
     pub fn append(&mut self, log: u16, frame: &Frame) -> Result<RecordRef> {
-        let Recorder { vol, logs, read_only } = self;
-        if *read_only {
-            return Err(Error::WriteProtected);
-        }
+        self.writable()?;
+        let Recorder { vol, logs, .. } = self;
         let l = logs.get_mut(log as usize).ok_or_else(|| Error::InvalidArgument(format!("no log {log}")))?;
         let r = l.append(vol.dev(), frame);
         self.check(r)
@@ -877,10 +891,8 @@ impl<D: BlockDev> Recorder<D> {
 
     /// Make everything appended so far durable: pad every log, write, one flush.
     pub fn commit(&mut self) -> Result<()> {
-        let Recorder { vol, logs, read_only } = self;
-        if *read_only {
-            return Err(Error::WriteProtected);
-        }
+        self.writable()?;
+        let Recorder { vol, logs, .. } = self;
         let mut r = Ok(());
         for l in logs.iter_mut() {
             r = l.commit_prepare(vol.dev());
@@ -901,6 +913,58 @@ impl<D: BlockDev> Recorder<D> {
             }
         }
         self.check(r)
+    }
+
+    /// Optional hook for an imminent power failure (SPEC R6.7), for boards
+    /// with a power-fail signal and some hold-up time. Makes everything
+    /// appended so far durable with the least device work, then halts:
+    /// per log, pad and write the buffered remainder (less than one chunk plus
+    /// a pad unit), then one flush. It opens no segment and writes no summary
+    /// (those stay held). Every log and the flush are attempted even if a
+    /// log's write fails; the first error is returned.
+    ///
+    /// Afterwards `append`, `set_track` and `commit` fail with
+    /// [`Error::Halted`] without touching the device, so nothing is in
+    /// flight when the supply collapses. If power holds after all, call
+    /// [`Recorder::resume`]. Correctness never depends on this call: a cut
+    /// without it, or during it, is an ordinary crash.
+    pub fn power_fail(&mut self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::WriteProtected);
+        }
+        if self.halted {
+            return Ok(());
+        }
+        self.halted = true;
+        let Recorder { vol, logs, .. } = self;
+        let mut first_err = None;
+        for l in logs.iter_mut() {
+            match l.commit_prepare(vol.dev()) {
+                Ok(()) => {}
+                Err(Error::WriteProtected) => return self.check(Err(Error::WriteProtected)),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if let Err(e) = vol.dev().flush() {
+            first_err.get_or_insert(e.into());
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => {
+                for l in logs.iter_mut() {
+                    l.stats.commits += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resume writing after a [`Recorder::power_fail`] that was a false
+    /// alarm. Held summaries are written by the next commit.
+    pub fn resume(&mut self) {
+        self.halted = false;
     }
 
     /// Clean shutdown: commit, then flush once more so the summaries of

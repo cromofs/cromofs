@@ -272,7 +272,14 @@ fn run(seed: u64, steps: usize, dev_segs: u64) {
             });
         } else if r < 0.85 {
             let before = dev.stats().durable_flushes;
-            rec.as_mut().unwrap().commit().unwrap();
+            if rng.random_bool(0.1) {
+                // The power-fail hook, then a false alarm: same guarantee as a commit.
+                let r = rec.as_mut().unwrap();
+                r.power_fail().unwrap();
+                r.resume();
+            } else {
+                rec.as_mut().unwrap().commit().unwrap();
+            }
             if dev.stats().durable_flushes == before {
                 continue; // cut before the commit's flush: nothing committed
             }
@@ -462,6 +469,60 @@ fn write_errors_abandon_segment_and_continue() {
     let c = read_log(&vol, 0).unwrap();
     assert!(c.segments.iter().all(|&(i, _)| i != 1));
     assert!(!c.frames.is_empty());
+}
+
+// spec: R6.7
+
+#[test]
+fn power_fail_commits_once_then_halts() {
+    let dev = SimDev::new(22 * SEG as u64);
+    mkfs(&dev, &MkfsOptions { seg_size: SEG, ..MkfsOptions::new([8; 16], 0) }).unwrap();
+    let mut r = open(&dev);
+    r.set_track(0, 0, info(0)).unwrap();
+    fn frame(i: i64, d: &[u8]) -> Frame<'_> {
+        Frame { track_id: 0, ftype: FType::Key, pts: i, dts: i, wall_ns: i, data: d }
+    }
+    // Enough to close segments (their summaries are then held) and to leave
+    // an uncommitted remainder in both logs.
+    let n = 60;
+    for i in 0..n {
+        let d = payload(i as u64, 3000);
+        r.append(0, &frame(i, &d)).unwrap();
+        r.append(1, &frame(i, &d)).unwrap();
+    }
+    assert!(r.stats(0).segments_closed >= 2);
+    let before = dev.stats();
+    r.power_fail().unwrap();
+    assert!(r.is_halted());
+    let after = dev.stats();
+    assert_eq!(after.flushes, before.flushes + 1, "one flush");
+    assert!(after.writes - before.writes <= NLOGS as u64, "one write per log at most");
+    assert!(after.bytes_written - before.bytes_written < NLOGS as u64 * (cfg().chunk as u64 + PAD));
+    assert_eq!(dev.pending_writes(), 0, "nothing written after the flush (no summaries)");
+
+    // Halted: every write call fails without touching the device.
+    let d = payload(999, 3000);
+    assert!(matches!(r.append(0, &frame(n, &d)), Err(cromo::Error::Halted)));
+    assert!(matches!(r.commit(), Err(cromo::Error::Halted)));
+    assert!(matches!(r.set_track(0, 0, info(1)), Err(cromo::Error::Halted)));
+    r.power_fail().unwrap(); // again: no-op
+    assert_eq!(dev.stats(), after);
+
+    // The power cut: everything appended before the call survives.
+    let cut = dev.crash_select(|_| false);
+    let vol = Volume::open(&cut).unwrap();
+    for log in 0..NLOGS as u16 {
+        let c = read_log(&vol, log).unwrap();
+        assert_eq!(c.frames.len(), n as usize, "log {log}");
+        assert!(c.frames.iter().enumerate().all(|(i, f)| f.data == payload(i as u64, 3000)));
+    }
+
+    // False alarm instead: resume, and recording carries on.
+    r.resume();
+    r.append(0, &frame(n, &d)).unwrap();
+    r.close().unwrap();
+    let vol = Volume::open(&dev).unwrap();
+    assert_eq!(read_log(&vol, 0).unwrap().frames.len(), n as usize + 1);
 }
 
 // spec: R7.5, R7.6, R3.4

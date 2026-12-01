@@ -27,6 +27,8 @@ pub enum Error {
     WriteProtected,
     #[error("device failed: {0}")]
     DeviceFailed(String),
+    #[error("recorder halted by power_fail")]
+    Halted,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

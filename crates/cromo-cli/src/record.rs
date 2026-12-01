@@ -14,6 +14,10 @@
 //! muxer interleaves tracks only roughly, and within a log wall time must
 //! not go backwards.
 //!
+//! Power-fail signal: SIGUSR1 (or SIGPWR on Linux) means power is about to
+//! fail. The recorder commits what it has appended, writes nothing more and
+//! exits with an error (SPEC R6.7).
+//!
 //! Metrics: every `--stats-secs`, one line on stderr and (optionally) one
 //! JSON object per line to `--stats-file`: rates, host WAF, commits, flush
 //! latency percentiles.
@@ -368,16 +372,28 @@ impl<D: BlockDev> Rec<D> {
 // ---------------------------------------------------------------------------
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Power is about to fail (SPEC R6.7): SIGUSR1, or SIGPWR on Linux.
+static POWER_FAIL: AtomicBool = AtomicBool::new(false);
+/// How often the main loop looks at the signal flags while input is idle.
+/// It bounds the reaction time to a power-fail signal.
+const POLL: Duration = Duration::from_millis(5);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn on_power_fail(_: libc::c_int) {
+    POWER_FAIL.store(true, Ordering::SeqCst);
+}
+
 fn install_signals() {
-    // SAFETY: the handler only stores to an atomic.
+    // SAFETY: the handlers only store to an atomic.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, on_power_fail as *const () as libc::sighandler_t);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        libc::signal(libc::SIGPWR, on_power_fail as *const () as libc::sighandler_t);
     }
 }
 
@@ -464,6 +480,15 @@ pub fn record(a: RecordArgs) -> Result<()> {
     );
 
     loop {
+        if POWER_FAIL.load(Ordering::SeqCst) {
+            // Commit what has been appended and write nothing more: frames
+            // still in the reorder buffer are lost, as in an unannounced cut.
+            let t = Instant::now();
+            let res = r.rec.power_fail();
+            eprintln!("power-fail signal: commit took {:.1} ms; stopped", t.elapsed().as_secs_f64() * 1e3);
+            res.context("power-fail commit")?;
+            bail!("stopped by power-fail signal");
+        }
         if STOP.load(Ordering::SeqCst) {
             eprintln!("signal: stopping");
             break;
@@ -471,7 +496,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
         if a.duration_s > 0 && started.elapsed().as_secs() >= a.duration_s {
             break;
         }
-        let chunk = match rx.recv_timeout(Duration::from_millis(200)) {
+        let chunk = match rx.recv_timeout(POLL) {
             Ok(c) => Some(c),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

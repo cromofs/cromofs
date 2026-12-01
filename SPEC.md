@@ -20,7 +20,7 @@ Conventions: *must* is a requirement; text in *italics* or marked "Note" is expl
 | Time lookup               | **In-RAM segment index** built in the background after mount. It handles clock steps via epochs (§8)                                                                        |
 | Superblocks               | Two immutable copies (first and last segment), written only by `mkfs`                          |
 | Bad segments              | Abandon, best-effort discard, continue. `seg_seq` is not tied to position (§7.3)                                                                                            |
-| Power-fail signal         | None in v1: correctness never depends on one (a hook is an open gap, [open questions](docs/open-questions.md))                          |
+| Power-fail signal         | Optional: `Recorder::power_fail` commits what is buffered and halts (R6.7). Correctness never depends on it                                                                 |
 | License                   | MIT. It is GPL-compatible, so a future kernel port can include the code                                                                                                    |
 | Out of scope for v1       | Protected clips, FEC, kernel module, cache-disable via CMD49; everything under [`docs/proposals/`](docs/proposals/)                                                 |
 
@@ -78,21 +78,21 @@ Checked after every crash by the crash suite (`crates/cromo/tests/crash.rs`).
 
 ### Superblock (block 0 of SB0 and SB1)
 
-| Off | Field | Type | Notes |
-|---|---|---|---|
-| 0 | magic | u32 | `"A0SB"` |
-| 4 | crc | u32 | CRC32C of bytes 8..4095 |
-| 8 | version | u16 | 1 |
-| 10 | nlogs | u16 | ≤ 8 |
-| 12 | incompat | u32 | Feature bits a reader must understand (encryption: `ENCRYPTED`, [proposal 009](docs/proposals/009-encryption.md); FEC). 0 in v1 |
-| 16 | vol_uuid | u8[16] | |
-| 32 | sector_size | u32 | 512 |
-| 36 | pad_unit | u32 | `P` |
-| 40 | seg_size | u32 | `S` |
-| 44 | compat | u32 | Ignorable feature bits |
-| 48 | dev_bytes | u64 | Device size at format |
-| 56 | created_ns | u64 | |
-| 64 | logs[8] | 64 B each | `log_id u16, rsvd u16, first_seg u32, nsegs u32, rsvd u32, name [u8;48]` |
+| Off | Field       | Type      | Notes                                                                                                                           |
+| --- | ----------- | --------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | magic       | u32       | `"A0SB"`                                                                                                                        |
+| 4   | crc         | u32       | CRC32C of bytes 8..4095                                                                                                         |
+| 8   | version     | u16       | 1                                                                                                                               |
+| 10  | nlogs       | u16       | ≤ 8                                                                                                                             |
+| 12  | incompat    | u32       | Feature bits a reader must understand (encryption: `ENCRYPTED`, [proposal 009](docs/proposals/009-encryption.md); FEC). 0 in v1 |
+| 16  | vol_uuid    | u8[16]    |                                                                                                                                 |
+| 32  | sector_size | u32       | 512                                                                                                                             |
+| 36  | pad_unit    | u32       | `P`                                                                                                                             |
+| 40  | seg_size    | u32       | `S`                                                                                                                             |
+| 44  | compat      | u32       | Ignorable feature bits                                                                                                          |
+| 48  | dev_bytes   | u64       | Device size at format                                                                                                           |
+| 56  | created_ns  | u64       |                                                                                                                                 |
+| 64  | logs[8]     | 64 B each | `log_id u16, rsvd u16, first_seg u32, nsegs u32, rsvd u32, name [u8;48]`                                                        |
 
 - **R2.8** Every magic begins with the bytes `41 30` ("A0"). All integers are little-endian; structures are fixed-layout.
 - **R2.9** Every header (superblock, segment header, record header, summary) carries a CRC32C, and decoders reject a structure whose magic, CRC, version or field ranges are wrong, without panicking on any input.
@@ -220,11 +220,10 @@ A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream o
 - **Timestamps** are the encoder's pts/dts. **Wall time** follows the encoder clock from one anchor `(dts, system time)` shared by all tracks, so it is smooth and A/V-consistent; when arrival drifts more than 2 s from the prediction (a clock step, a stalled encoder), the anchor resets, and a step back becomes a new clock epoch (§8).
 - **Ordering**: the TS muxer interleaves tracks only roughly, so frames wait in a 1.5 s reorder buffer and reach each log in wall-time order. Later stragglers are clamped and counted (`late`).
 - **Commits** every `--commit-ms` (1 s) and after each keyframe. SIGINT/SIGTERM or end of input drains the buffer, commits and closes.
+- **Power-fail signal**: SIGUSR1, or SIGPWR on Linux, calls `power_fail` (R6.7) within about 5 ms and exits with an error. Frames still in the reorder buffer are not written.
 - **Metrics**: every `--stats-secs`, a line on stderr and a JSON object to `--stats-file`: frames, bytes, write rate, host WAF, commits, flush latency p50/p99/max, resyncs, late frames, TS drops.
 
 `scripts/e2e-record.sh` replays a two-tier + AAC TS in real time into `cromo record` and checks every frame and audio packet bit-exact with the encoder's timing; `scripts/soak.sh` runs a long CBR feed with a monitor reading the live volume.
-
-## 6. Commit and durability
 
 ## 6. Commit and durability
 
@@ -234,6 +233,7 @@ A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream o
 - **R6.4** **Deferred summary:** a closed segment's summary is written only after the next flush. If the ring wraps onto the segment first, the summary is dropped. Closing the recorder flushes once more so the last summaries are durable. ([RATIONALE](RATIONALE.md) §6.)
 - **R6.5** `append` closes a full segment before advancing the clock for the new frame, and opens the next segment after it, so a summary's `t_last`/`epoch_last` describe its own records and the next header's `t_first` is the new frame's time.
 - **R6.6** Metrics: flush latency (p50/p99/max), commit bytes, pad bytes, achieved host WAF.
+- **R6.7** **Power-fail hook (optional):** `Recorder::power_fail` pads each log to `P`, writes its remaining buffer (less than one chunk plus `P` per log) and issues one `flush()`; it opens no segment and writes no summary. It attempts every log and the flush even if a log's write fails. The recorder is then halted: `append`, `set_track` and `commit` fail with `Halted` without touching the device, until `resume` (a false alarm), after which it continues as after a commit. A power cut without the call, or during it, is an ordinary crash (I1–I6). ([RATIONALE](RATIONALE.md) §6.)
 
 Note: host WAF from padding is `1 + (P/2)/(R·T)`; at 1 s and 4 KiB, 8 Mb/s → 1.002, 1 Mb/s → 1.016 (I7).
 

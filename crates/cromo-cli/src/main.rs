@@ -156,6 +156,8 @@ enum Cmd {
     /// Video tracks map to --video LOG:TRACK in input order (default: the
     /// first to log 1, the second to log 0); AAC to --audio (default 0:1).
     /// Stops at end of input or on SIGINT/SIGTERM, committing what it has.
+    /// SIGUSR1 (or SIGPWR on Linux) signals an imminent power failure: it
+    /// commits what it has appended, writes nothing more and exits with an error.
     Record {
         target: PathBuf,
         /// TS file or FIFO (default: stdin).

@@ -17,7 +17,7 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
 
 Found when the spec was rewritten as rules; the design described these, the code does not have them:
 
-- **Power-fail hook**: `power_fail()` (stop new device writes, one best-effort commit within a deadline, refuse further writes). Correctness never depended on it.
+- **Power-fail hook, remaining**: `Recorder::power_fail` exists (SPEC R6.7), but its commit has no deadline (a blocking write or flush cannot be cut short), and the hold-up time it needs on a target board is unmeasured (one write of under a chunk per log plus one flush). `cromo record` drops its reorder buffer (up to 1.5 s) on the signal; `cromod` should not hold frames back.
 - **`durable_upto` and waiters**: a per-log `(seg_seq, rec_idx)` durable mark with wake-ups after each commit, for publishers that need to know what is durable (`cromod`'s `SYNC`, [proposal 004](proposals/004-cromod.md), needs it).
 - **A writer thread with a bounded frame channel** between publishers and the recorder. Today the `Recorder` is single-threaded and its caller owns it; `cromod` would add the channel.
 - **A `segment_abandoned` event**: abandonments are counted (`abandoned_segments`), not emitted as events.
