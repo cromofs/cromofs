@@ -32,6 +32,11 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
   - Nothing feeds per-member wear to the allocator yet (`Recorder::set_member_wear`).
   - The multi-card crash test checks I1–I3; the full invariant suite runs on single devices.
   - On a full volume, heads are placed by retention, not by member: two logs can end up with their heads on one card.
+- **Cloud mirror** (SPEC §12):
+  - No S3 client: the uploader writes to a directory (or a bucket mounted as one). Nothing has run against a real object store.
+  - Cold open of a long history is thousands of sequential small requests ([proposal 007](proposals/007-cloud-mirror.md)).
+  - The uploader rebuilds a log's index from the card whenever it has caught up, which on a pool volume reads the zone table each time.
+  - Not built: event-based priority for `main`, tail objects, the uplink share, the pause signal, bucket reading from the CLI.
 
 ## Gaps between the original design and the code
 

@@ -134,3 +134,14 @@ Measured on the test card through the macOS reader, a full build probes 59,611 h
 - **Why backpressure instead of dropping.** A dropped frame breaks every later frame of its GOP, and only the encoder can choose what to give up (skip a frame, lower a tier). Blocking tells it, and costs the daemon nothing.
 - **Why merge by "every open track has a frame waiting".** The fixed 1.5 s hold of the test recorder delays every frame by 1.5 s and loses that much on a power cut. A track's frames arrive in order, so once every open track of a log has one waiting, the oldest of them cannot be overtaken. The timeout remains for a track that is open and silent.
 - **Why replies are sent without waiting.** One writer thread serves every publisher; a publisher that stops reading must not be able to stall it. Replies are small and rare, so a full socket buffer means a broken peer.
+
+## 12. Cloud mirror
+
+- **Why segments are the objects.** A closed segment already has everything an object needs: it never changes, it checks itself, and `(vol_uuid, log, seg_seq)` names it for good. Uploading it verbatim needs no second format, and what plays from the card plays from the bucket.
+- **Why the uploader is a separate, read-only process.** It has network access and credentials; the recorder has neither. A compromised uploader cannot damage the card, and one that only may `PutObject` cannot delete footage either.
+- **Why the bucket is the uploader's state.** State on the card would be one more thing to keep crash-consistent, written by a process that should not write there. Keys that always get the same bytes make every upload repeatable.
+- **Why verify before upload.** The bucket outlives the card. A segment the card has damaged, or one read while the writer was reusing it, must not be stored as footage.
+- **Why count what is lost.** A typical uplink cannot carry full HD, so losing `main` segments is normal operation. A count says how much; a silent skip would look like complete coverage.
+- **Why reading is a virtual device.** The readers, the index, the playheads and their tests are written against a volume. Laying the mirrored segments out as one, with a header's position no longer checked, reuses all of it; a second reader for buckets would have to be kept equal to the first by hand.
+- **Why the card is asked first and checked after.** The card is local and holds the newest footage, including the open segment the bucket never has. The writer replaces a segment's header before its data (R6.4), so a header that still carries the sequence number after the data was read proves the data is that segment's.
+

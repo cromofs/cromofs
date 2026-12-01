@@ -13,6 +13,8 @@ crates/
   cromo-cli      mkfs, info, dump, synth, ls (index), ingest, export (raw streams), record, health; verify (fsck) later.
                 Multi-call: run as `mkfs.<type>` (a link), it acts as `mkfs`, so `mkfs -t <type>` works
   cromo-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
+  cromo-sync     the cloud mirror (SPEC §12): `store` (object store interface; directory and in-memory stores),
+                `upload` (the uploader), `chunk` (index chunks), `source` (a read-only device over card and bucket)
   cromod         the recorder daemon (SPEC §11): `proto` (wire format, no I/O), `sock` (Unix socket messages with
                 fd passing), `server` (generic over BlockDev), `client` (a publisher), and the `cromod` binary
 ```

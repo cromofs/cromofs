@@ -320,6 +320,8 @@ pub struct Volume<D: BlockDev> {
     sb_source: SbSource,
     /// Device offset of each member (one, 0, for a single device).
     bases: Vec<u64>,
+    /// See [`Volume::open_virtual`].
+    any_idx: bool,
 }
 
 impl<D: BlockDev> Volume<D> {
@@ -351,9 +353,22 @@ impl<D: BlockDev> Volume<D> {
             }
             let sb_source = if primary { SbSource::Primary } else { SbSource::Backup };
             let bases = members.iter().map(|m| m.base).collect();
-            return Ok(Volume { dev, sb, sb_source, bases });
+            return Ok(Volume { dev, sb, sb_source, bases, any_idx: false });
         }
         Err(Error::NoSuperblock)
+    }
+
+    /// Open a volume whose segments are not where their headers say: a view
+    /// assembled from segments copied elsewhere (a bucket, R12.8), each at
+    /// a position chosen by the view. A header's `seg_idx` is then not
+    /// checked against its position; `seg_seq` still is, everywhere.
+    pub fn open_virtual(dev: D) -> Result<Self> {
+        Ok(Volume { any_idx: true, ..Self::open(dev)? })
+    }
+
+    /// Whether a header (or directory entry) naming `seg_idx` belongs at `idx`.
+    pub fn idx_matches(&self, seg_idx: u32, idx: u32) -> bool {
+        self.any_idx || seg_idx == idx
     }
 
     pub fn superblock(&self) -> &Superblock {
@@ -419,7 +434,8 @@ impl<D: BlockDev> Volume<D> {
         let mut b = vec![0u8; BLOCK_SIZE];
         self.dev.read_at(&mut b, off).ok()?;
         let h = SegHeader::decode(&b).ok()?;
-        (h.vol_uuid == self.sb.vol_uuid && h.seg_idx == idx && (h.log_id as usize) < self.sb.logs.len()).then_some(h)
+        (h.vol_uuid == self.sb.vol_uuid && self.idx_matches(h.seg_idx, idx) && (h.log_id as usize) < self.sb.logs.len())
+            .then_some(h)
     }
 
     /// Probe and classify one segment header.
@@ -430,7 +446,9 @@ impl<D: BlockDev> Volume<D> {
             return Ok(SegProbe::Err(e));
         }
         Ok(match SegHeader::decode(&b) {
-            Ok(h) if h.vol_uuid == self.sb.vol_uuid && h.log_id == log_id && h.seg_idx == idx => SegProbe::Cur(h),
+            Ok(h) if h.vol_uuid == self.sb.vol_uuid && h.log_id == log_id && self.idx_matches(h.seg_idx, idx) => {
+                SegProbe::Cur(h)
+            }
             _ => SegProbe::None,
         })
     }
@@ -463,7 +481,10 @@ impl<D: BlockDev> Volume<D> {
         }
         let hdr = match SegHeader::decode(&b[..BLOCK_SIZE]) {
             Ok(h)
-                if h.vol_uuid == self.sb.vol_uuid && h.log_id == log_id && h.seg_idx == idx && h.seg_seq == seg_seq =>
+                if h.vol_uuid == self.sb.vol_uuid
+                    && h.log_id == log_id
+                    && self.idx_matches(h.seg_idx, idx)
+                    && h.seg_seq == seg_seq =>
             {
                 h
             }

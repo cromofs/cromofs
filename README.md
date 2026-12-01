@@ -53,6 +53,9 @@ ffmpeg -re -i … -f mpegts - | cromo publish /run/cromo/cromo0.sock --video hd 
 cromo mkfs /dev/mmcblk0,/dev/mmcblk1 --zone-size 1G
 cromo record /dev/mmcblk0,/dev/mmcblk1 --retain 0:30d < feed.ts
 
+# Mirror closed segments to an object store (here a directory or a mounted bucket), read-only on the card
+cromo-sync /dev/mmcblk0 --to /mnt/bucket --prefix cameras --rate 4M
+
 # Card wear (Linux, native SD slot, root): Micron CMD56 health report
 cromo health /dev/mmcblk0
 

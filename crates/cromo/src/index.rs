@@ -139,7 +139,9 @@ impl LogIndex {
             if let Some(idx) = map.idx_of(s) {
                 if let Some((h, entries)) = vol.read_dir(log_id, idx, s, every as usize)? {
                     for e in entries.into_iter().flatten() {
-                        if e.seg_seq >= trust_from && e.seg_seq < s && map.idx_of(e.seg_seq) == Some(e.seg_idx) {
+                        let at = map.idx_of(e.seg_seq);
+                        if e.seg_seq >= trust_from && e.seg_seq < s && at.is_some_and(|i| vol.idx_matches(e.seg_idx, i))
+                        {
                             listed.insert(e.seg_seq, e);
                         }
                     }

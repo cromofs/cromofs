@@ -1,0 +1,22 @@
+[package]
+name = "cromo-sync"
+description = "CromoFS cloud mirror: uploads closed segments to an object store and reads a volume back from it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cromo-sync"
+path = "src/main.rs"
+
+[dependencies]
+cromo.workspace = true
+cromo-format.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cromo = { workspace = true, features = ["sim"] }
+rand.workspace = true

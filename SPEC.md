@@ -460,6 +460,31 @@ The production write interface. One process owns a volume; any number of publish
 
 `cromo publish SOCKET --video NAME … --audio NAME` is a publisher for testing: it demuxes a TS feed like the test recorder (§5) and sends the frames to a daemon. `scripts/e2e-cromod.sh` runs ffmpeg through it into `cromod` and checks every frame bit-exact.
 
-## 12. Changes proposed to this spec
+## 12. Cloud mirror (`cromo-sync`)
 
-Designed, not built; each moves into this spec when built: [proposal 007](docs/proposals/007-cloud-mirror.md) cloud mirror, [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).
+A volume's closed segments are copied to an object store as bandwidth permits, and a volume is played from the card, the store, or both. No on-disk format change.
+
+- **R12.1** **Segments are the objects.** A closed segment (one with a valid summary) is uploaded verbatim, one object each; the open segment stays on the card. Keys:
+
+  ```
+  <prefix>/<vol_uuid, 32 hex>/<log name>/seg/<seg_seq, 16 hex>     the segment's bytes, unchanged
+  <prefix>/<vol_uuid, 32 hex>/<log name>/idx/<first seg_seq, 16 hex>   an index chunk (R12.2)
+  <prefix>/<vol_uuid, 32 hex>/superblock                           the superblock block
+  ```
+
+  *A closed segment is immutable, self-describing and named for good by `(vol_uuid, log, seg_seq)`, since `seg_seq` is never reused (R3.2). Fixed-width hex makes keys sort by sequence.*
+- **R12.2** **Index chunks.** Chunk `g` of a log covers `seg_seq` `128g + 1 ..= 128(g + 1)` and has one entry per uploaded segment in that range: `seg_seq`, header CRC, `epoch`, `t_first`, and the summary's `t_last`, `epoch_last`, flags and RAP table. It is written once the upload has passed the range. Layout (little-endian): `"A0IX"`, CRC32C of the rest, `u16 version` (1), `u16 log_id`, `u32 entries`, then per entry `u64 seg_seq, u32 hdr_crc, u32 epoch, i64 t_first, i64 t_last, u32 epoch_last, u16 flags, u16 nraps` and `nraps` × `(u32 offset, u8 track, u8 ftype, u16 0, i64 pts, i64 t_key)`. A decoder rejects a chunk whose magic, CRC, version or length is wrong.
+- **R12.3** **The uploader reads the card and keeps no state on it.** It opens the volume read-only (I6) and never writes to it. The bucket is its state: at start it lists each log's newest segment object and continues after it, and rebuilds the entries of the index chunk that covers it from the objects if that chunk is not there. A key always gets the same bytes, so an uploader killed at any point, in an object or between an object and its chunk, leaves a bucket that the next run completes to exactly what an uninterrupted run leaves.
+- **R12.4** **Verify before upload.** A segment read from the card is uploaded only if its header is this volume's and this log's and carries the expected `seg_seq`, its summary belongs to that header, and every record's CRCs hold to the end of the segment. A segment that fails is counted (`bad_segments`), reported by `(log, seg_seq)` and skipped; the segments around it are uploaded. A header that carries another `seg_seq` means the card has reused the segment: it is counted as lost (R12.6), and nothing of the new lap is stored under the old key.
+- **R12.5** **Priority.** The configuration names the logs to upload, most urgent first (default: `audio`, `sub`, then the rest). The uploader takes the oldest closed segment of the most urgent log that has one, so a log is complete before a less urgent one gets the uplink.
+- **R12.6** **Losses are counted.** A segment the card reclaims before it is uploaded is counted in the log's `lost_before_upload`, never skipped silently: uploaded plus lost is every sequence number from the first uploaded to the newest.
+- **R12.7** **Rate.** Uploads keep to a byte rate (a token bucket of at least one segment), and stop while the application has paused the uploader (live viewing needs the uplink).
+- **R12.8** **A view.** `VirtualDev` is a read-only device assembled from segment sources: `CardSource` (a volume) and `ObjectSource` (a bucket, with a cache of whole segments and ranged requests for headers, directories and summaries). It lays every segment of a log out by `seg_seq` as a pool volume of 32-segment zones and synthesizes that superblock; opened with `Volume::open_virtual`, where a header's `seg_idx` is not compared with its position (`seg_seq` still is), it is read by `LogReader`, `Playhead` and `AdaptivePlayhead` unchanged. A view of a bucket alone has the card's index entries and frames, bit-exact, for everything uploaded.
+- **R12.9** **Card first, bucket behind.** A segment is asked of each source in turn. With the card first it serves what it still holds, and recent footage needs no request to the bucket; the bucket serves the history the card has reclaimed. After reading from the card the source checks that the segment's header still carries the `seg_seq`: a segment reclaimed since the source last looked makes it look again and falls through to the bucket. A bucket that cannot be reached leaves what the card holds playable.
+- **R12.10** **The object store** needs `put`, a ranged `get`, and a `list` of keys with a prefix after a given key, in order. Nothing is deleted or overwritten with different bytes, so the uploader's credentials need only `PutObject`, `GetObject` and `ListBucket`. Stores: a directory (a local mirror, or a bucket mounted as a file system) and an in-memory one for tests.
+
+`cromo-sync TARGET --to DIR [--prefix P] [--order audio,sub,main] [--rate 4M] [--once]` runs the uploader next to the recorder.
+
+## 13. Changes proposed to this spec
+
+Designed, not built; each moves into this spec when built: [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).

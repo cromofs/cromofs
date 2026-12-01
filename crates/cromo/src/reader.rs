@@ -102,7 +102,11 @@ impl LoadedSeg {
 pub(crate) fn load_segment<D: BlockDev>(vol: &Volume<D>, log_id: u16, idx: u32, seq: u64) -> Option<LoadedSeg> {
     let data = vol.read_segment(log_id, idx).ok()?;
     let hdr = SegHeader::decode(&data[..BLOCK_SIZE]).ok()?;
-    if hdr.vol_uuid != vol.superblock().vol_uuid || hdr.log_id != log_id || hdr.seg_idx != idx || hdr.seg_seq != seq {
+    if hdr.vol_uuid != vol.superblock().vol_uuid
+        || hdr.log_id != log_id
+        || !vol.idx_matches(hdr.seg_idx, idx)
+        || hdr.seg_seq != seq
+    {
         return None;
     }
     let records = scan_segment_padded(&data, seq, vol.superblock().pad_unit).records;

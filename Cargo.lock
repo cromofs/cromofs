@@ -205,6 +205,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cromo-sync"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cromo",
+ "cromo-format",
+ "rand",
+ "thiserror",
+]
+
+[[package]]
 name = "cromod"
 version = "0.1.0"
 dependencies = [
