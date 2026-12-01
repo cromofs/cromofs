@@ -15,6 +15,8 @@ crates/
   cromo-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
   cromo-sync     the cloud mirror (SPEC §12): `store` (object store interface; directory and in-memory stores),
                 `upload` (the uploader), `chunk` (index chunks), `source` (a read-only device over card and bucket)
+  cromo-moq      the Media over QUIC mapping (SPEC §13): groups and IDs from a LogReader, fetch, timeline,
+                catalog, the origin's source policy; a library, no transport
   cromod         the recorder daemon (SPEC §11): `proto` (wire format, no I/O), `sock` (Unix socket messages with
                 fd passing), `server` (generic over BlockDev), `client` (a publisher), and the `cromod` binary
 ```

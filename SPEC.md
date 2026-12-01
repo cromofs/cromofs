@@ -485,6 +485,25 @@ A volume's closed segments are copied to an object store as bandwidth permits, a
 
 `cromo-sync TARGET --to DIR [--prefix P] [--order audio,sub,main] [--rate 4M] [--once]` runs the uploader next to the recorder.
 
-## 13. Changes proposed to this spec
+## 13. Media over QUIC mapping (`cromo-moq`)
 
-Designed, not built; each moves into this spec when built: [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).
+How a volume's tracks appear as MoQ tracks, from the card or from the cloud mirror (§12). MoQ Transport is still a draft: this fixes what a publisher and an origin must agree on whatever the wire looks like, and is built as a library with no transport.
+
+| MoQ | CromoFS |
+|---|---|
+| Namespace | `(camera id, volume NAME)` |
+| Track name | the `cromod` track name (§11), resolved to `(log, track_id)` |
+| Group | video: a `KEY` and everything up to the next; audio and metadata: one wall-clock second of one clock epoch |
+| Object | one frame, payload as stored |
+
+- **R13.1** **Groups** are decided by the stored frames alone. A video group starts at a `KEY`; a group of any other track starts at a frame whose `(epoch, t_key / 10^9)` differs from that of the track's frame before it. Frames before the first start a source can show are not served as a group (a source whose oldest segment begins mid-group has no frame before it to compare with). A group is whole once the frame that starts the next one exists. Objects are the group's frames in order, numbered from 0, each with its `pts` (also in µs) and capture time `t_key`, the payload unchanged.
+- **R13.2** **Group ID** = `(seg_seq << 24) | rec_idx` of the group's first frame (the record holding its first fragment). It fits MoQ's 62-bit IDs, increases in write order across segments, laps of a ring, clock steps, zones and member cards, and is the same on the card and in the bucket, since mirrored segments are byte-identical: both sources give the same groups, IDs and payloads, so relays can cache across them and a player can switch source.
+- **R13.3** **Catalog**, from `TRACK_INFO`: per track its name, the codec string (`avc1.PPCCLL` from avcC, `hvc1.…` from hvcC, `mp4a.40.N` from the AudioSpecificConfig, `opus`), resolution or sample rate and channels, timebase, `initData` (the extradata, base64: WebCodecs' `description`), and `altGroup` shared by alternates (§9). It is one JSON object with `"packaging":"loc"`.
+- **R13.4** **`FETCH`** of a group ID returns that group from a source that holds it, the newest one as far as it goes. An ID that is not a group's, or whose segment the source does not hold (reclaimed by the ring, never recorded, not uploaded), is absent: never another lap's or another group's data.
+- **R13.5** **`timeline`**: per whole group `(group ID, epoch, t_key of its first frame)`. The group for a wall time is the last one starting at or before it (in a given epoch, or the newest epoch that has one); fetching it yields the frame `Playhead::seek_time` starts at.
+- **R13.6** **Live.** The live edge of a track is its newest group that has started: a video subscriber joins at the newest `KEY`. A group keeps its ID while it fills. After each refresh the publisher sends the whole groups above the last ID it sent, each once.
+- **R13.7** **Source.** For each group the origin picks the camera or the bucket: only the source that has it, if only one does (the camera must be reachable); a viewer on the camera's network gets what the camera has from the camera; otherwise the bucket, unless serving from the camera is strictly cheaper than cloud egress and at least a quarter of its uplink budget is free. A group that is nowhere is reported absent. If the chosen source turns out not to hold the group, the other is tried.
+
+## 14. Changes proposed to this spec
+
+Designed, not built; each moves into this spec when built: [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).

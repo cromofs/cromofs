@@ -145,3 +145,11 @@ Measured on the test card through the macOS reader, a full build probes 59,611 h
 - **Why reading is a virtual device.** The readers, the index, the playheads and their tests are written against a volume. Laying the mirrored segments out as one, with a header's position no longer checked, reuses all of it; a second reader for buckets would have to be kept equal to the first by hand.
 - **Why the card is asked first and checked after.** The card is local and holds the newest footage, including the open segment the bucket never has. The writer replaces a segment's header before its data (R6.4), so a header that still carries the sequence number after the data was read proves the data is that segment's.
 
+## 13. Media over QUIC mapping
+
+- **Why IDs come from log position.** Two sources must give the same IDs for the same media, or relays cannot cache across them and a player cannot switch between camera and cloud mid-stream. Mirrored segments are byte-identical, so `(seg_seq, rec_idx)` is the same in both, increases in write order, and survives clock steps, which timestamps do not.
+- **Why a group start must be visible in the data.** The card's oldest segment and the bucket's begin at different frames. A rule that made "the first frame I can see" a group start would give the same audio second two IDs.
+- **Why a second for audio and metadata.** They have no keyframes; a second is short enough to join quickly and long enough that group overhead does not dominate a 64 kb/s track.
+- **Why the mapping without the wire.** The mapping has been stable across MoQ Transport drafts; message formats have not. Fixing names, IDs and the catalog lets the storage side be tested now (card and bucket agree) and leaves the transport to a library when one is chosen.
+- **Why the bucket is the default source.** It costs the camera's uplink nothing, which live viewing and the uploader also need, and it works with the camera offline. The camera serves what only it has, and viewers on its own network.
+

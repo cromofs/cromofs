@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cromo-format", "crates/cromo", "crates/cromo-media", "crates/cromo-health", "crates/cromo-cli", "crates/cromod", "crates/cromo-sync"]
+members = ["crates/cromo-format", "crates/cromo", "crates/cromo-media", "crates/cromo-health", "crates/cromo-cli", "crates/cromod", "crates/cromo-sync", "crates/cromo-moq"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ cromo = { path = "crates/cromo" }
 cromo-media = { path = "crates/cromo-media" }
 cromo-health = { path = "crates/cromo-health" }
 cromod = { path = "crates/cromod" }
+cromo-sync = { path = "crates/cromo-sync" }
 zerocopy = { version = "0.8", features = ["derive"] }
 crc32c = "0.6"
 thiserror = "2"

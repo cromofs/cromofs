@@ -23,6 +23,10 @@ pub struct LogFrame {
     /// Clock epoch (§8), counted from the segment header's epoch.
     pub epoch: u32,
     pub clock_discont: bool,
+    /// Index, within its segment, of the record holding the frame's first
+    /// fragment. With `seg_seq` it names the frame wherever the segment is
+    /// copied (R13.2).
+    pub rec_idx: u32,
     /// Segment (seq, idx) holding the frame's first fragment.
     pub seg_seq: u64,
     pub seg_idx: u32,
@@ -308,6 +312,7 @@ impl<D: BlockDev> Iterator for FrameIter<'_, D> {
                     t_key: h.t_key,
                     epoch,
                     clock_discont: h.flags & rflags::CLOCK_DISCONT != 0,
+                    rec_idx: h.rec_idx,
                     seg_seq: seq,
                     seg_idx: seg.idx,
                     offset: r.offset,

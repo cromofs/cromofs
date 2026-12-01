@@ -37,6 +37,7 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
   - Cold open of a long history is thousands of sequential small requests ([proposal 007](proposals/007-cloud-mirror.md)).
   - The uploader rebuilds a log's index from the card whenever it has caught up, which on a pool volume reads the zone table each time.
   - Not built: event-based priority for `main`, tail objects, the uplink share, the pause signal, bucket reading from the CLI.
+- **MoQ** (SPEC §13): only the mapping is built. No transport, no `cromo-moq` or `cromo-origin` process; which MoQ Transport draft and QUIC library to target is undecided. The timeline is built by reading every segment ([proposal 008](proposals/008-moq-streaming.md)).
 
 ## Gaps between the original design and the code
 

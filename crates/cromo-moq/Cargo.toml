@@ -1,0 +1,16 @@
+[package]
+name = "cromo-moq"
+description = "CromoFS to Media over QUIC: deterministic group and object IDs, catalog, timeline, and the origin's choice of source."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cromo.workspace = true
+cromo-format.workspace = true
+
+[dev-dependencies]
+cromo = { workspace = true, features = ["sim"] }
+cromo-sync.workspace = true
+rand.workspace = true
