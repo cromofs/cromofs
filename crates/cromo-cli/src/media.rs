@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::timefmt;
 use anyhow::{Context, Result, bail};
 use cromo::format::{FType, TrackInfo, TrackKind};
-use cromo::{EpochSpan, FileDev, Frame, LogReader, Logs, Playhead, Recorder, Volume, WriterConfig};
+use cromo::{EpochSpan, Frame, LogReader, Logs, Playhead, Recorder, Volume, WriterConfig};
 use cromo_media::adts;
 use cromo_media::h26x::{self, Codec, ParamSets};
 
@@ -90,8 +90,7 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
     }
     evs.sort_by_key(|(t, _)| *t);
 
-    let dev = FileDev::open(a.target, true).with_context(|| format!("opening {}", a.target.display()))?;
-    let vol = Volume::open(dev)?;
+    let vol = Volume::open(crate::open_target(a.target, true)?)?;
     let (audio_log, audio_track) = a.audio_dest.unwrap_or(vol.audio_default());
     let mut rec = Recorder::open(vol, WriterConfig::default())?;
     if let Some(c) = acfg {
@@ -173,8 +172,7 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn ls(target: &Path) -> Result<()> {
-    let dev = FileDev::open(target, false).with_context(|| format!("opening {}", target.display()))?;
-    let vol = Volume::open(dev)?;
+    let vol = Volume::open(crate::open_target(target, false)?)?;
     for l in &vol.superblock().logs {
         let rd = LogReader::open(&vol, l.log_id)?;
         let ix = rd.index();
@@ -273,8 +271,7 @@ fn resolve_time(spans: &[EpochSpan], at: &str, epoch: Option<u32>, dur: i64) -> 
 }
 
 pub fn export(a: ExportArgs) -> Result<()> {
-    let dev = FileDev::open(a.target, false).with_context(|| format!("opening {}", a.target.display()))?;
-    let vol = Volume::open(dev)?;
+    let vol = Volume::open(crate::open_target(a.target, false)?)?;
     let logs = Logs::new(&vol, 8);
     let rd = logs.get(a.log)?;
     let (span, t) = resolve_time(&rd.index().spans, a.at, a.epoch, a.duration_ns)?;

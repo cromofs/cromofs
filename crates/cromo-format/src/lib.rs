@@ -19,6 +19,8 @@ pub const SECTOR_SIZE: u32 = 512;
 pub const VERSION: u16 = 1;
 pub const MAX_LOGS: usize = 8;
 pub const MAX_TRACKS: usize = 16;
+/// Most member cards of a multi-card volume (§2, R2.13).
+pub const MAX_MEMBERS: usize = 8;
 pub const LOG_NAME_LEN: usize = 48;
 pub const REC_HDR_SIZE: usize = 64;
 pub const REC_ALIGN: u64 = 8;
@@ -139,10 +141,21 @@ struct SuperblockRaw {
     created_ns: U64,
     logs: [LogDescRaw; MAX_LOGS],
     zone_segs: U32,
+    member_idx: U16,
+    nmembers: U16,
+    members: [MemberRaw; MAX_MEMBERS],
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct MemberRaw {
+    dev_bytes: U64,
+    first_seg: U32,
+    nsegs: U32,
 }
 
 const _: () = assert!(size_of::<LogDescRaw>() == 64);
-const _: () = assert!(size_of::<SuperblockRaw>() == 64 + 64 * MAX_LOGS + 4);
+const _: () = assert!(size_of::<SuperblockRaw>() == 64 + 64 * MAX_LOGS + 8 + 16 * MAX_MEMBERS);
 const _: () = assert!(size_of::<SuperblockRaw>() <= 1024);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,13 +179,30 @@ pub struct Superblock {
     /// Pool volume (§2, R2.11): segments per zone; 0 = every log owns a
     /// fixed range (`first_seg`, `nsegs`). In a pool volume those are 0.
     pub zone_segs: u32,
+    /// Multi-card volume (R2.13): which member this superblock is on, and
+    /// every member in order. Empty: a single-device volume. `dev_bytes`
+    /// is this member's size.
+    pub member_idx: u16,
+    pub members: Vec<Member>,
+}
+
+/// One member card of a multi-card volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pub dev_bytes: u64,
+    /// The member's first segment in the volume's data area (global index).
+    pub first_seg: u32,
+    /// Its data segments: a whole number of zones.
+    pub nsegs: u32,
 }
 
 /// Superblock `incompat` bits.
 pub mod incompat {
     /// The data area is a pool of zones shared by the logs.
     pub const POOL: u32 = 1 << 0;
-    pub const KNOWN: u32 = POOL;
+    /// The volume spans several member devices.
+    pub const MULTI: u32 = 1 << 1;
+    pub const KNOWN: u32 = POOL | MULTI;
 }
 
 impl Superblock {
@@ -180,9 +210,26 @@ impl Superblock {
         self.zone_segs > 0
     }
 
-    /// Segments between SB0 and SB1.
+    pub fn is_multi(&self) -> bool {
+        !self.members.is_empty()
+    }
+
+    /// Segments of the data area: between SB0 and SB1, or in a multi-card
+    /// volume every member's data segments.
     pub fn data_segs(&self) -> u64 {
-        self.total_segs() - 2
+        if self.is_multi() { self.members.iter().map(|m| m.nsegs as u64).sum() } else { self.total_segs() - 2 }
+    }
+
+    /// This volume's superblock as member `m` carries it.
+    pub fn for_member(&self, m: usize) -> Superblock {
+        Superblock { member_idx: m as u16, dev_bytes: self.members[m].dev_bytes, ..self.clone() }
+    }
+
+    /// The member holding data segment `idx`, and the segment's number on
+    /// that member's device (its data area starts at segment 1).
+    pub fn locate(&self, idx: u32) -> Option<(usize, u64)> {
+        let m = self.members.iter().position(|m| idx >= m.first_seg && idx - m.first_seg < m.nsegs)?;
+        Some((m, 1 + (idx - self.members[m].first_seg) as u64))
     }
 
     /// Zones in a pool volume (the last one may be short); 0 otherwise.
@@ -190,7 +237,7 @@ impl Superblock {
         if self.zone_segs == 0 { 0 } else { self.data_segs().div_ceil(self.zone_segs as u64) as u32 }
     }
 
-    /// Number of whole segments on the device.
+    /// Number of whole segments on the device (this member).
     pub fn total_segs(&self) -> u64 {
         self.dev_bytes / self.seg_size as u64
     }
@@ -216,6 +263,33 @@ impl Superblock {
         let total = self.total_segs();
         if total < 4 {
             return Err(Invalid("device too small"));
+        }
+        if self.is_multi() {
+            if !self.is_pool() {
+                return Err(Invalid("multi-card volumes are pool volumes"));
+            }
+            if self.members.len() > MAX_MEMBERS || self.member_idx as usize >= self.members.len() {
+                return Err(Invalid("members"));
+            }
+            if self.members[self.member_idx as usize].dev_bytes != self.dev_bytes {
+                return Err(Invalid("member size"));
+            }
+            let mut next = 0u64;
+            for m in &self.members {
+                let segs = m.dev_bytes / s as u64;
+                // Whole zones, between the member's SB0 and SB1.
+                if m.first_seg as u64 != next
+                    || m.nsegs == 0
+                    || m.nsegs % self.zone_segs != 0
+                    || segs < 2
+                    || m.nsegs as u64 > segs - 2
+                {
+                    return Err(Invalid("member range"));
+                }
+                next += m.nsegs as u64;
+            }
+        } else if self.member_idx != 0 {
+            return Err(Invalid("member_idx"));
         }
         if self.is_pool() {
             if self.data_segs() > u32::MAX as u64 {
@@ -268,7 +342,15 @@ impl Superblock {
         raw.dev_bytes.set(self.dev_bytes);
         raw.created_ns.set(self.created_ns);
         raw.zone_segs.set(self.zone_segs);
-        raw.incompat.set(if self.is_pool() { incompat::POOL } else { 0 });
+        raw.incompat
+            .set(if self.is_pool() { incompat::POOL } else { 0 } | if self.is_multi() { incompat::MULTI } else { 0 });
+        raw.member_idx.set(self.member_idx);
+        raw.nmembers.set(self.members.len() as u16);
+        for (r, m) in raw.members.iter_mut().zip(&self.members) {
+            r.dev_bytes.set(m.dev_bytes);
+            r.first_seg.set(m.first_seg);
+            r.nsegs.set(m.nsegs);
+        }
         for (r, l) in raw.logs.iter_mut().zip(&self.logs) {
             r.log_id.set(l.log_id);
             r.first_seg.set(l.first_seg);
@@ -297,6 +379,14 @@ impl Superblock {
         if raw.sector_size.get() != SECTOR_SIZE {
             return Err(FormatError::Invalid("sector_size"));
         }
+        let nmembers = raw.nmembers.get() as usize;
+        if nmembers > MAX_MEMBERS || (raw.incompat.get() & incompat::MULTI != 0) != (nmembers != 0) {
+            return Err(FormatError::Invalid("members"));
+        }
+        let members = raw.members[..nmembers].iter();
+        let members = members
+            .map(|m| Member { dev_bytes: m.dev_bytes.get(), first_seg: m.first_seg.get(), nsegs: m.nsegs.get() })
+            .collect();
         let nlogs = raw.nlogs.get() as usize;
         if nlogs == 0 || nlogs > MAX_LOGS {
             return Err(FormatError::Invalid("nlogs"));
@@ -316,6 +406,8 @@ impl Superblock {
             compat: raw.compat.get(),
             logs,
             zone_segs: raw.zone_segs.get(),
+            member_idx: raw.member_idx.get(),
+            members,
         };
         sb.validate()?;
         Ok(sb)
@@ -399,6 +491,15 @@ struct SegHeaderRaw {
     tracks: [TrackPtrsRaw; MAX_TRACKS],
     rec_cum_ns: U64,
     policy: PolicyRaw,
+    hints: [HintRaw; MAX_LOGS],
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct HintRaw {
+    seq: U64,
+    rec_cum_ns: U64,
+    epoch: U32,
 }
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
@@ -456,7 +557,8 @@ impl Policy {
 }
 
 const _: () = assert!(size_of::<PtrRaw>() == 24);
-const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_TRACKS + 24);
+const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_TRACKS + 24 + 20 * MAX_LOGS);
+const _: () = assert!(size_of::<SegHeaderRaw>() <= SB_COPY_OFF);
 const _: () = assert!(std::mem::offset_of!(SegHeaderRaw, rec_cum_ns) == 832);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,6 +584,20 @@ pub struct SegHeader {
     pub rec_cum_ns: u64,
     /// The log's retention policy when the segment was opened (pool volumes).
     pub policy: Policy,
+    /// Multi-card volumes (R3.17): where every log of the volume was when
+    /// this segment was opened, index = log id. Empty elsewhere.
+    pub hints: Vec<LogHint>,
+}
+
+/// A log's position as another log's header remembers it (R3.17): a writer
+/// that mounts without the member holding the log's newest zones resumes
+/// past it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogHint {
+    /// The highest `seg_seq` the log had used (0: none).
+    pub seq: u64,
+    pub rec_cum_ns: u64,
+    pub epoch: u32,
 }
 
 /// Offset and size of the superblock copy in a segment header (§3.1, R3.16).
@@ -532,6 +648,14 @@ impl SegHeader {
         }
         raw.rec_cum_ns.set(self.rec_cum_ns);
         raw.policy = self.policy.to_raw();
+        if self.hints.len() > MAX_LOGS {
+            return Err(FormatError::Invalid("hints"));
+        }
+        for (r, h) in raw.hints.iter_mut().zip(&self.hints) {
+            r.seq.set(h.seq);
+            r.rec_cum_ns.set(h.rec_cum_ns);
+            r.epoch.set(h.epoch);
+        }
         let mut b = new_block();
         b[..size_of::<SegHeaderRaw>()].copy_from_slice(raw.as_bytes());
         if let Some(sb) = sb {
@@ -570,6 +694,17 @@ impl SegHeader {
                 .collect(),
             rec_cum_ns: raw.rec_cum_ns.get(),
             policy: Policy::from_raw(&raw.policy)?,
+            hints: {
+                let h = raw.hints.iter();
+                let mut h: Vec<LogHint> = h
+                    .map(|h| LogHint { seq: h.seq.get(), rec_cum_ns: h.rec_cum_ns.get(), epoch: h.epoch.get() })
+                    .collect();
+                // Trailing zero entries are "none": a header without hints has none.
+                while h.last() == Some(&LogHint::default()) {
+                    h.pop();
+                }
+                h
+            },
         })
     }
 }

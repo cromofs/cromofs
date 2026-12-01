@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use cromo::format::{FType, Superblock, TrackInfo, TrackKind};
 use cromo::{
-    BlockDev, FileDev, Frame, MkfsOptions, Recorder, SegProbe, Volume, WriterConfig, mkfs, plan, scan_segment,
+    BlockDev, FileDev, Frame, MkfsOptions, MultiDev, Recorder, SegProbe, Volume, WriterConfig, mkfs, plan, scan_segment,
 };
 
 #[derive(Parser)]
@@ -26,7 +26,9 @@ struct Cli {
 enum Cmd {
     /// Create a CromoFS volume on a device or image file.
     Mkfs {
-        /// Device (e.g. /dev/mmcblk0, /dev/rdisk4) or image file.
+        /// Device (e.g. /dev/mmcblk0, /dev/rdisk4) or image file. Several,
+        /// separated by commas, make one multi-card volume (a pool volume);
+        /// every other command takes the same list as its TARGET.
         target: PathBuf,
         /// Create/resize an image file of this size (e.g. 1G). Files only.
         #[arg(long, value_parser = parse_size)]
@@ -376,44 +378,91 @@ fn cmd_mkfs(
         opt.zone_segs = u32::try_from(z / seg_size).context("zone-size too large")?;
     }
 
+    let paths = target_paths(target);
     if dry_run {
-        let bytes = match size {
-            Some(s) => s,
-            None => FileDev::open(target, false)?.size(),
-        };
-        print_sb(&plan(bytes, &opt)?);
+        let sizes = paths
+            .iter()
+            .map(|p| {
+                Ok(match size {
+                    Some(s) => s,
+                    None => FileDev::open(p, false)?.size(),
+                })
+            })
+            .collect::<Result<Vec<u64>>>()?;
+        match sizes.as_slice() {
+            [bytes] => print_sb(&plan(*bytes, &opt)?),
+            _ => print_sb(&cromo::plan_multi(&sizes, &opt)?[0]),
+        }
         return Ok(());
     }
 
-    let dev = match size {
-        Some(s) => {
-            if target.exists() && !std::fs::metadata(target)?.is_file() {
-                bail!("--size is only valid for image files");
+    let mut devs = Vec::new();
+    for target in &paths {
+        let dev = match size {
+            Some(s) => {
+                if target.exists() && !std::fs::metadata(target)?.is_file() {
+                    bail!("--size is only valid for image files");
+                }
+                if target.exists() && !force {
+                    bail!("{} exists; use --force to overwrite", target.display());
+                }
+                FileDev::create_image(target, s)?
             }
-            if target.exists() && !force {
-                bail!("{} exists; use --force to overwrite", target.display());
-            }
-            FileDev::create_image(target, s)?
+            None => FileDev::open(target, true).with_context(|| format!("opening {}", target.display()))?,
+        };
+        if dev.is_device() && !force {
+            bail!("{} is a device node; this will destroy its contents. Re-run with --force.", target.display());
         }
-        None => FileDev::open(target, true).with_context(|| format!("opening {}", target.display()))?,
+        if !force && MultiDev::open(vec![&dev]).is_ok_and(|d| Volume::open(d).is_ok()) {
+            bail!("{} already holds a CromoFS volume; use --force to reformat", target.display());
+        }
+        devs.push(dev);
+    }
+    let sb = match devs.as_slice() {
+        [dev] => mkfs(dev, &opt)?,
+        // Several targets: one multi-card volume (a pool volume).
+        _ => cromo::mkfs_multi(&devs, &opt)?.swap_remove(0),
     };
-    if dev.is_device() && !force {
-        bail!("{} is a device node; this will destroy its contents. Re-run with --force.", target.display());
-    }
-    if !force && Volume::open(&dev).is_ok() {
-        bail!("{} already holds a CromoFS volume; use --force to reformat", target.display());
-    }
-    let sb = mkfs(&dev, &opt)?;
     println!("Formatted {}", target.display());
     print_sb(&sb);
     Ok(())
 }
 
+/// The member devices a TARGET names: one path, or several separated by
+/// commas (a multi-card volume).
+pub(crate) fn target_paths(target: &Path) -> Vec<PathBuf> {
+    target.to_string_lossy().split(',').filter(|s| !s.is_empty()).map(PathBuf::from).collect()
+}
+
+/// Open TARGET: a device or image, or the members of a multi-card volume.
+/// A single device opens as a one-member [`MultiDev`], which behaves as
+/// the device.
+pub(crate) fn open_target(target: &Path, write: bool) -> Result<MultiDev<FileDev>> {
+    let devs = target_paths(target)
+        .iter()
+        .map(|p| FileDev::open(p, write).with_context(|| format!("opening {}", p.display())))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(MultiDev::open(devs)?)
+}
+
 fn cmd_info(target: &Path) -> Result<()> {
-    let dev = FileDev::open(target, false).with_context(|| format!("opening {}", target.display()))?;
-    let vol = Volume::open(dev)?;
+    let vol = Volume::open(open_target(target, false)?)?;
     println!("Superblock: {:?}", vol.sb_source());
     print_sb(vol.superblock());
+    let sb = vol.superblock();
+    for (i, (m, st)) in sb.members.iter().zip(vol.member_states()).enumerate() {
+        println!(
+            "  member {i}: {}, zones {}..{}, {}",
+            fmt_bytes(m.dev_bytes),
+            m.first_seg / sb.zone_segs,
+            (m.first_seg + m.nsegs) / sb.zone_segs,
+            match st {
+                cromo::MemberState::Ok => "present",
+                cromo::MemberState::ReadOnly => "read-only",
+                cromo::MemberState::Missing => "MISSING",
+            }
+        );
+    }
     if vol.is_pool() {
         // Who holds what, from one header per zone.
         let t = cromo::ZoneTable::probe(&vol)?;
@@ -437,7 +486,18 @@ fn cmd_info(target: &Path) -> Result<()> {
                 fmt_bytes(zs.len() as u64 * zone)
             );
         }
-        println!("  free zones  {}", t.zones.iter().filter(|z| z.is_none()).count());
+        // Zones on a missing member are unknown, not free.
+        let states = vol.member_states();
+        let present = |z: usize| {
+            let m = sb.locate(z as u32 * sb.zone_segs).map_or(0, |(m, _)| m);
+            !sb.is_multi() || states[m] != cromo::MemberState::Missing
+        };
+        let free = (0..t.zones.len()).filter(|&z| t.zones[z].is_none() && present(z)).count();
+        println!("  free zones  {free}");
+        let unknown = (0..t.zones.len()).filter(|&z| !present(z)).count();
+        if unknown > 0 {
+            println!("  on missing members  {unknown} zones");
+        }
     }
     Ok(())
 }
@@ -519,8 +579,7 @@ fn print_sb(sb: &Superblock) {
 }
 
 fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<()> {
-    let dev = FileDev::open(target, false).with_context(|| format!("opening {}", target.display()))?;
-    let vol = Volume::open(dev)?;
+    let vol = Volume::open(open_target(target, false)?)?;
     let l = vol.log(log)?.clone();
     let nsegs = vol.idx_space(log)?;
     match seg {
@@ -598,8 +657,7 @@ fn cmd_synth(
     if fps == 0 || gop == 0 {
         bail!("fps and gop must be > 0");
     }
-    let dev = FileDev::open(target, true).with_context(|| format!("opening {}", target.display()))?;
-    let mut rec = Recorder::open(Volume::open(dev)?, WriterConfig::default())?;
+    let mut rec = Recorder::open(Volume::open(open_target(target, true)?)?, WriterConfig::default())?;
     apply_retain(&mut rec, retain)?;
     let before = rec.position(log).context("no such log")?;
     rec.set_track(

@@ -9,15 +9,15 @@ use std::collections::VecDeque;
 use std::io;
 
 use cromo_format::{
-    BLOCK_SIZE, DATA_OFF, DirEntry, FType, MAX_DIR_ENTRIES, MAX_RAPS, MAX_TRACKS, PAD_TRACK, Policy, Ptr, REC_ALIGN,
-    REC_HDR_SIZE, RapEntry, RecordHeader, SegHeader, Summary, TrackInfo, TrackPtrs, align_up, dir_payload_len,
-    encode_dir, encode_pad, encode_record, hdr_crc_of, rflags, sflags, summary_off,
+    BLOCK_SIZE, DATA_OFF, DirEntry, FType, LogHint, MAX_DIR_ENTRIES, MAX_RAPS, MAX_TRACKS, PAD_TRACK, Policy, Ptr,
+    REC_ALIGN, REC_HDR_SIZE, RapEntry, RecordHeader, SegHeader, Summary, TrackInfo, TrackPtrs, align_up,
+    dir_payload_len, encode_dir, encode_pad, encode_record, hdr_crc_of, rflags, sflags, summary_off,
 };
 
-use crate::dev::BlockDev;
-use crate::pool::{Pool, ZoneTable};
+use crate::dev::{BlockDev, MemberState};
+use crate::pool::{Members, Pool, ZoneTable};
 use crate::recover::{LiveMap, VERIFY_WINDOW, live_map_in};
-use crate::volume::{Error, Result, ScanStop, SegProbe, Volume, scan_segment_padded};
+use crate::volume::{Error, Geom, Result, ScanStop, SegProbe, Volume, scan_segment_padded};
 
 /// Backward wall-clock steps up to this are clamped; larger ones start a new epoch (§8).
 pub const CLOCK_BACKSTEP_NS: i64 = 2_000_000_000;
@@ -216,14 +216,19 @@ pub(crate) struct LogWriter {
     policy: Policy,
     /// The segment holding the first fragment of the frame being appended.
     pinned: Option<u32>,
-    /// Byte offset of the log's segment 0 on the device.
-    base: u64,
+    /// Where the log's segments are on the device.
+    geom: Geom,
+    /// Multi-card volume mounted with a member missing (R7.29): the log's
+    /// newest segments may be on it. Before the next segment, move past
+    /// any sequence number they can have, into a zone of its own.
+    jump: Option<u64>,
     seg_size: u32,
     pad: u32,
     data_end: u32,
     vol_uuid: [u8; 16],
-    /// The encoded superblock, copied into every segment header (R3.16).
-    sb_block: Box<cromo_format::Block>,
+    /// The encoded superblock of each member (one on a single device),
+    /// copied into the headers of the segments on it (R3.16).
+    sb_blocks: Vec<Box<cromo_format::Block>>,
     chunk: usize,
 
     seg: Option<OpenSeg>,
@@ -259,7 +264,7 @@ impl LogWriter {
     }
 
     fn seg_dev_off(&self, idx: u32) -> u64 {
-        self.base + idx as u64 * self.seg_size as u64
+        self.geom.off(idx)
     }
 
     /// The index after `idx` in write order. In a pool it may be the zone's end.
@@ -296,12 +301,17 @@ impl LogWriter {
             zone_end: 0,
             policy: Policy::default(),
             pinned: None,
-            base: if pooled { 1 } else { l.first_seg as u64 } * sb.seg_size as u64,
+            geom: vol.geom(l),
+            jump: None,
             seg_size: sb.seg_size,
             pad: sb.pad_unit,
             data_end: summary_off(sb.seg_size),
             vol_uuid: sb.vol_uuid,
-            sb_block: sb.encode()?,
+            sb_blocks: if sb.is_multi() {
+                (0..sb.members.len()).map(|m| sb.for_member(m).encode()).collect::<std::result::Result<_, _>>()?
+            } else {
+                vec![sb.encode()?]
+            },
             chunk: align_up(cfg.chunk.max(sb.pad_unit as usize) as u64, sb.pad_unit as u64) as usize,
             seg: None,
             next_idx: 0,
@@ -510,7 +520,7 @@ impl LogWriter {
         if n == 0 {
             return Ok(());
         }
-        let off = self.base + seg.idx as u64 * self.seg_size as u64 + seg.buf_off as u64;
+        let off = self.geom.off(seg.idx) + seg.buf_off as u64;
         let mut res = dev.write_at(&seg.buf[..n], off);
         if matches!(&res, Err(e) if e.kind() != io::ErrorKind::ReadOnlyFilesystem) {
             res = dev.write_at(&seg.buf[..n], off); // retry once
@@ -540,6 +550,14 @@ impl LogWriter {
         let _ = dev.discard(self.seg_dev_off(seg.idx), self.seg_size as u64);
         self.next_idx = self.after(seg.idx);
         self.next_seq = seg.seq + 1;
+        // The segment's member is gone or read-only: so is the rest of the zone.
+        let off = self.seg_dev_off(seg.idx);
+        let members = dev.members();
+        if members.len() > 1
+            && members.iter().any(|m| m.state != MemberState::Ok && (m.base..m.base + m.size).contains(&off))
+        {
+            self.next_idx = self.next_idx.max(self.zone_end);
+        }
         self.consecutive_abandons += 1;
         if self.consecutive_abandons > VERIFY_WINDOW {
             return Err(Error::DeviceFailed(format!(
@@ -554,6 +572,10 @@ impl LogWriter {
     /// volume, first move into a new zone if the current one is used up.
     fn open_seg<D: BlockDev>(&mut self, dev: &D, mut pool: Option<&mut Pool>) -> Result<()> {
         debug_assert!(self.seg.is_none());
+        if let Some(floor) = self.jump.take() {
+            self.next_seq = self.next_seq.max(floor);
+            self.next_idx = self.next_idx.max(self.zone_end);
+        }
         let mut entering = None;
         if let Some(pool) = pool.as_deref_mut().filter(|_| self.next_idx >= self.zone_end) {
             let c = pool
@@ -595,8 +617,14 @@ impl LogWriter {
             tracks: self.ptrs.clone(),
             rec_cum_ns: self.clock.rec_cum,
             policy: self.policy,
+            hints: Vec::new(),
         };
-        let block = hdr.encode_with(Some(&self.sb_block))?;
+        if let Some(pool) = pool.as_deref_mut().filter(|p| p.members.is_some()) {
+            pool.hints[self.log_id as usize] =
+                LogHint { seq: self.next_seq, rec_cum_ns: self.clock.rec_cum, epoch: self.clock.epoch };
+            hdr.hints = pool.hints.clone();
+        }
+        let block = hdr.encode_with(Some(&self.sb_blocks[self.geom.member(self.next_idx)]))?;
         self.seg = Some(OpenSeg {
             idx: self.next_idx,
             seq: self.next_seq,
@@ -1012,9 +1040,45 @@ impl<D: BlockDev> Recorder<D> {
     /// Recover all logs. Performs no device writes (I6).
     pub fn open(vol: Volume<D>, cfg: WriterConfig) -> Result<Self> {
         let table = if vol.is_pool() { Some(ZoneTable::probe(&vol)?) } else { None };
-        let logs = (0..vol.superblock().logs.len() as u16)
+        let mut logs = (0..vol.superblock().logs.len() as u16)
             .map(|id| LogWriter::recover(&vol, id, &cfg, table.as_ref()))
             .collect::<Result<Vec<_>>>()?;
+        let sb = vol.superblock();
+        let members = sb.is_multi().then(|| Members {
+            first_zone: sb.members.iter().map(|m| m.first_seg / sb.zone_segs).collect(),
+            state: vol.member_states(),
+            wear: vec![0; sb.members.len()],
+        });
+        // Where each log is, as far as the headers on the present members
+        // know: its own newest header, and what the other logs' zones
+        // remember of it (R3.17).
+        let mut hints: Vec<LogHint> = logs
+            .iter()
+            .map(|l| LogHint { seq: l.next_seq - 1, rec_cum_ns: l.clock.rec_cum, epoch: l.clock.epoch })
+            .collect();
+        if let (Some(m), Some(t)) = (&members, &table) {
+            for z in t.zones.iter().flatten() {
+                for (h, known) in z.hdr.hints.iter().zip(hints.iter_mut()) {
+                    known.seq = known.seq.max(h.seq);
+                    known.rec_cum_ns = known.rec_cum_ns.max(h.rec_cum_ns);
+                    known.epoch = known.epoch.max(h.epoch);
+                }
+            }
+            // Mounted without a member (R7.29): a log's newest segments may
+            // be on it. Resume past any sequence number they can have, in a
+            // new zone and a new clock epoch.
+            let missing = sb.members.iter().zip(&m.state).filter(|(_, s)| **s == MemberState::Missing);
+            let missing: u64 = missing.map(|(mb, _)| mb.nsegs as u64).sum();
+            if missing > 0 {
+                for (l, h) in logs.iter_mut().zip(&hints) {
+                    l.seg = None;
+                    l.jump = Some(h.seq + 1 + missing);
+                    l.clock.rec_cum = h.rec_cum_ns;
+                    l.clock.epoch = h.epoch + 1;
+                    l.clock.t_key = i64::MIN;
+                }
+            }
+        }
         let pool = table.map(|table| Pool {
             table,
             policies: logs.iter().map(|l| l.policy).collect(),
@@ -1022,6 +1086,8 @@ impl<D: BlockDev> Recorder<D> {
             avoid: Vec::new(),
             taken: Vec::new(),
             shortfalls: vec![0; logs.len()],
+            members,
+            hints,
         });
         Ok(Recorder {
             vol,
@@ -1037,6 +1103,16 @@ impl<D: BlockDev> Recorder<D> {
     /// Pool volumes: the zone table and allocator inputs.
     pub fn pool(&self) -> Option<&Pool> {
         self.pool.as_ref()
+    }
+
+    /// Multi-card volumes: tell the allocator each member's wear, percent
+    /// of life used (§10); guaranteed logs prefer the least worn (R4.8).
+    pub fn set_member_wear(&mut self, wear: &[u8]) {
+        if let Some(m) = self.pool.as_mut().and_then(|p| p.members.as_mut()) {
+            for (w, v) in m.wear.iter_mut().zip(wear) {
+                *w = *v;
+            }
+        }
     }
 
     /// The log's retention policy: the last one set, or recovered from the
@@ -1124,7 +1200,15 @@ impl<D: BlockDev> Recorder<D> {
         self.writable()?;
         self.latest_wall = frame.wall_ns;
         let Recorder { vol, logs, pool, .. } = self;
+        if let Some(p) = pool.as_mut() {
+            p.sync_members(vol);
+        }
         let l = logs.get_mut(log as usize).ok_or_else(|| Error::InvalidArgument(format!("no log {log}")))?;
+        if let Some(floor) = l.jump.as_mut() {
+            // Past anything written before now, whatever the headers knew:
+            // a log opens far fewer than 2^20 segments a second.
+            *floor = (*floor).max(((frame.wall_ns.max(0) as u64) / 1_000_000_000) << 20);
+        }
         let r = l.append(vol.dev(), frame, pool.as_mut());
         // Zones the log moved into are reclaimed for whoever owned them:
         // their summaries still held must not be written there.

@@ -25,6 +25,13 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
   - `scripts/soak.sh` still drives `cromo record`; a soak through the daemon has not run.
   - `DURABLE` reports only after a `SYNC`; there is no per-log durable mark pushed to publishers after ordinary commits.
   - A publisher that sends faster than the card writes is blocked without limit; whether an encoder would rather drop to a lower tier is its decision, and it has no signal for it besides the blocking.
+- **Multi-card volumes** (SPEC R2.13, R2.14):
+  - Mirroring of guaranteed logs is not built ([proposal 006](proposals/006-multi-card.md)).
+  - Tested on `SimDev` and image files only. How a real slot reports a pulled card (which errno, how long a write stalls first) is unmeasured; `MultiDev` drops a member after four failed writes in a row or a failed flush.
+  - `cromod` does not notice a card returning while it runs, and reports a degraded volume only on stderr at start.
+  - Nothing feeds per-member wear to the allocator yet (`Recorder::set_member_wear`).
+  - The multi-card crash test checks I1–I3; the full invariant suite runs on single devices.
+  - On a full volume, heads are placed by retention, not by member: two logs can end up with their heads on one card.
 
 ## Gaps between the original design and the code
 

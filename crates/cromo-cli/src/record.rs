@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use crate::timefmt;
 use anyhow::{Context, Result, bail};
 use cromo::format::{FType, TrackInfo, TrackKind};
-use cromo::{BlockDev, FileDev, Frame, Recorder, Volume, WriterConfig};
+use cromo::{BlockDev, Frame, Recorder, Volume, WriterConfig};
 use cromo_media::adts::{self, AdtsConfig};
 use cromo_media::h26x::{self, Codec, ParamSets};
 use cromo_media::ts::{Demuxer, EsKind, Pes};
@@ -130,6 +130,9 @@ impl<D: BlockDev> BlockDev for TimedDev<D> {
     }
     fn discard(&self, off: u64, len: u64) -> std::io::Result<()> {
         self.dev.discard(off, len)
+    }
+    fn members(&self) -> Vec<cromo::MemberInfo> {
+        self.dev.members()
     }
 }
 
@@ -469,8 +472,8 @@ fn pct(v: &mut [u32], p: f64) -> f64 {
 
 pub fn record(a: RecordArgs) -> Result<()> {
     install_signals();
-    let dev = FileDev::open(a.target, true).with_context(|| format!("opening {}", a.target.display()))?;
-    let direct = dev.is_direct();
+    let dev = crate::open_target(a.target, true)?;
+    let direct = (0..dev.len()).filter_map(|m| dev.member(m)).all(|d| d.is_direct());
     let dev = TimedDev { dev, st: Mutex::new(IoStats::default()) };
     let vol = Volume::open(dev).context("not a CromoFS volume (mkfs first)")?;
     let nlogs = vol.superblock().logs.len();

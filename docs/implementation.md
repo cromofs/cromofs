@@ -50,6 +50,8 @@ Optional fault modes:
 - write-protect after N bytes;
 - **power cut after N writes**: from that write on, nothing more becomes pending or durable, while the host carries on unaware. It is followed by a crash. This injects crashes *inside* an operation, for example between a segment's data and its summary, or between a header and its barrier flush. Crashes between API calls can't reach those windows.
 
+Multi-card volumes (SPEC R2.13) are `cromo::MultiDev`: the members end to end in one address space, each at the offset its predecessors' sizes add up to whether or not it is present. `Volume::open` asks the device for its members (`BlockDev::members`; one for an ordinary device, and wrappers forward it) and reads the superblock from the first one present. The writer holds each member's encoded superblock for the header copies, and the allocator (`pool::choose_placed`) gets the members' states from the device before each append. Tests: `crates/cromo/tests/multi.rs`.
+
 ## Test strategy
 
 Traceability: tests name the SPEC rules they check with a `// spec: R7.5, I2` comment above the test; `scripts/spec-coverage.py` (in CI) lists each rule's tests and the untested ones, and fails on a tag that names no rule.

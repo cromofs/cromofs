@@ -49,6 +49,10 @@ ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | cromo record /dev/sd
 cromod cromo0                                           # /etc/cromo/cromo0.toml, /run/cromo/cromo0.sock
 ffmpeg -re -i … -f mpegts - | cromo publish /run/cromo/cromo0.sock --video hd --video sd --audio audio
 
+# Several cards as one volume (a pool volume); every command takes the same list
+cromo mkfs /dev/mmcblk0,/dev/mmcblk1 --zone-size 1G
+cromo record /dev/mmcblk0,/dev/mmcblk1 --retain 0:30d < feed.ts
+
 # Card wear (Linux, native SD slot, root): Micron CMD56 health report
 cromo health /dev/mmcblk0
 

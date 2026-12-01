@@ -18,11 +18,37 @@ pub trait BlockDev: Send + Sync {
     fn discard(&self, _off: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
+    /// The member devices behind this one, in address order: one for an
+    /// ordinary device. A wrapper around a device forwards this.
+    fn members(&self) -> Vec<MemberInfo> {
+        vec![MemberInfo { base: 0, size: self.size(), state: MemberState::Ok }]
+    }
+}
+
+/// State of one member of a multi-card volume (SPEC R2.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberState {
+    Ok,
+    /// Readable; writes are refused (the card wore out, R10.5).
+    ReadOnly,
+    /// Not there, or failed: neither readable nor writable.
+    Missing,
+}
+
+/// A member's place in a device's address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberInfo {
+    pub base: u64,
+    pub size: u64,
+    pub state: MemberState,
 }
 
 impl<D: BlockDev + ?Sized> BlockDev for Arc<D> {
     fn size(&self) -> u64 {
         (**self).size()
+    }
+    fn members(&self) -> Vec<MemberInfo> {
+        (**self).members()
     }
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         (**self).read_at(buf, off)
@@ -41,6 +67,9 @@ impl<D: BlockDev + ?Sized> BlockDev for Arc<D> {
 impl<D: BlockDev + ?Sized> BlockDev for &D {
     fn size(&self) -> u64 {
         (**self).size()
+    }
+    fn members(&self) -> Vec<MemberInfo> {
+        (**self).members()
     }
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         (**self).read_at(buf, off)

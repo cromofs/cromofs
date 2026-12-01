@@ -9,7 +9,7 @@ use cromo_format::{
     summary_off,
 };
 
-use crate::dev::BlockDev;
+use crate::dev::{BlockDev, MemberState};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -94,6 +94,8 @@ pub fn plan(dev_bytes: u64, opt: &MkfsOptions) -> Result<Superblock> {
             compat: 0,
             logs: logs.collect(),
             zone_segs: opt.zone_segs,
+            member_idx: 0,
+            members: Vec::new(),
         };
         if (sb.nzones() as u64) < 2 * nlogs {
             return Err(Error::Geometry(format!(
@@ -135,6 +137,8 @@ pub fn plan(dev_bytes: u64, opt: &MkfsOptions) -> Result<Superblock> {
         compat: 0,
         logs,
         zone_segs: 0,
+        member_idx: 0,
+        members: Vec::new(),
     };
     sb.validate()?;
     Ok(sb)
@@ -149,10 +153,83 @@ pub fn plan(dev_bytes: u64, opt: &MkfsOptions) -> Result<Superblock> {
 /// earlier formats is rejected at mount by `vol_uuid`.
 pub fn mkfs<D: BlockDev>(dev: &D, opt: &MkfsOptions) -> Result<Superblock> {
     let sb = plan(dev.size(), opt)?;
+    write_format(dev, &sb, opt.discard)?;
+    Ok(sb)
+}
+
+/// Compute every member's superblock for a multi-card volume on devices of
+/// the given sizes (R2.13). The volume is a pool volume: with
+/// `opt.zone_segs` 0, zones are 1 GiB, or smaller so every log has two.
+pub fn plan_multi(sizes: &[u64], opt: &MkfsOptions) -> Result<Vec<Superblock>> {
+    use cromo_format::{MAX_MEMBERS, Member};
+    if sizes.is_empty() || sizes.len() > MAX_MEMBERS {
+        return Err(Error::Geometry(format!("a volume has 1 to {MAX_MEMBERS} members")));
+    }
+    let seg = opt.seg_size as u64;
+    let avail = |size: u64| (size / seg).saturating_sub(2);
+    let total: u64 = sizes.iter().map(|s| avail(*s)).sum();
+    let nlogs = opt.logs.len() as u64;
+    let mut zone_segs = opt.zone_segs as u64;
+    if zone_segs == 0 {
+        zone_segs = ((1u64 << 30) / seg).max(1);
+        while zone_segs > 1 && total / zone_segs < 2 * nlogs.max(1) {
+            zone_segs /= 2;
+        }
+    }
+    let mut members = Vec::new();
+    let mut next = 0u64;
+    for (i, size) in sizes.iter().enumerate() {
+        let nsegs = avail(*size) / zone_segs * zone_segs;
+        if nsegs == 0 {
+            return Err(Error::Geometry(format!("member {i} is too small for one zone of {zone_segs} segments")));
+        }
+        let first_seg = u32::try_from(next).map_err(|_| Error::Geometry("too many segments".into()))?;
+        members.push(Member { dev_bytes: *size, first_seg, nsegs: nsegs as u32 });
+        next += nsegs;
+    }
+    if next > u32::MAX as u64 {
+        return Err(Error::Geometry("too many segments".into()));
+    }
+    if next / zone_segs < 2 * nlogs {
+        return Err(Error::Geometry(format!("{} zones: {nlogs} logs need at least {}", next / zone_segs, 2 * nlogs)));
+    }
+    let logs = opt.logs.iter().enumerate();
+    let logs = logs.map(|(i, (name, _))| LogDesc { log_id: i as u16, first_seg: 0, nsegs: 0, name: name.clone() });
+    let sb = Superblock {
+        vol_uuid: opt.vol_uuid,
+        pad_unit: opt.pad_unit,
+        seg_size: opt.seg_size,
+        dev_bytes: sizes[0],
+        created_ns: opt.created_ns,
+        compat: 0,
+        logs: logs.collect(),
+        zone_segs: zone_segs as u32,
+        member_idx: 0,
+        members,
+    };
+    let all: Vec<Superblock> = (0..sizes.len()).map(|m| sb.for_member(m)).collect();
+    for sb in &all {
+        sb.validate()?;
+    }
+    Ok(all)
+}
+
+/// Format several devices as one multi-card volume: each gets its own
+/// superblocks, which describe all of them.
+pub fn mkfs_multi<D: BlockDev>(devs: &[D], opt: &MkfsOptions) -> Result<Vec<Superblock>> {
+    let sizes: Vec<u64> = devs.iter().map(|d| d.size()).collect();
+    let sbs = plan_multi(&sizes, opt)?;
+    for (dev, sb) in devs.iter().zip(&sbs) {
+        write_format(dev, sb, opt.discard)?;
+    }
+    Ok(sbs)
+}
+
+fn write_format<D: BlockDev>(dev: &D, sb: &Superblock, discard: bool) -> Result<()> {
     let seg = sb.seg_size as u64;
-    if opt.discard {
+    if discard {
         if sb.is_pool() {
-            let _ = dev.discard(seg, sb.data_segs() * seg);
+            let _ = dev.discard(seg, (sb.total_segs() - 2) * seg);
         }
         for l in &sb.logs {
             let _ = dev.discard(l.first_seg as u64 * seg, l.nsegs as u64 * seg);
@@ -176,7 +253,7 @@ pub fn mkfs<D: BlockDev>(dev: &D, opt: &MkfsOptions) -> Result<Superblock> {
     dev.write_at(&block[..], 0)?;
     dev.write_at(&block[..], sb.sb1_seg() * seg)?;
     dev.flush()?;
-    Ok(sb)
+    Ok(())
 }
 
 fn zero_range<D: BlockDev>(dev: &D, mut off: u64, mut len: u64) -> Result<()> {
@@ -194,6 +271,30 @@ fn zero_range<D: BlockDev>(dev: &D, mut off: u64, mut len: u64) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Volume
 // ---------------------------------------------------------------------------
+
+/// Segment index → device offset, for one log.
+#[derive(Debug, Clone)]
+pub(crate) struct Geom {
+    seg: u64,
+    /// Offset of index 0 on a single device.
+    base: u64,
+    /// Multi-card: per member, (first index, segments, offset of its first).
+    members: Vec<(u32, u32, u64)>,
+}
+
+impl Geom {
+    /// The member holding `idx` (0 on a single device).
+    pub(crate) fn member(&self, idx: u32) -> usize {
+        self.members.iter().position(|&(first, n, _)| idx >= first && idx - first < n).unwrap_or(0)
+    }
+
+    pub(crate) fn off(&self, idx: u32) -> u64 {
+        match self.members.get(self.member(idx)) {
+            Some(&(first, _, off0)) => off0 + (idx - first) as u64 * self.seg,
+            None => self.base + idx as u64 * self.seg,
+        }
+    }
+}
 
 /// Where the superblock was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,36 +318,40 @@ pub struct Volume<D: BlockDev> {
     dev: D,
     sb: Superblock,
     sb_source: SbSource,
+    /// Device offset of each member (one, 0, for a single device).
+    bases: Vec<u64>,
 }
 
 impl<D: BlockDev> Volume<D> {
     /// Read the superblock: SB0 at offset 0, else SB1 found by probing every
     /// legal segment size for "start of the last whole segment".
     pub fn open(dev: D) -> Result<Self> {
-        let size = dev.size();
-        let mut b = vec![0u8; BLOCK_SIZE];
-        let accept = |sb: Superblock| -> Option<Superblock> { (sb.dev_bytes <= size).then_some(sb) };
-
-        if size >= BLOCK_SIZE as u64 && dev.read_at(&mut b, 0).is_ok() {
-            if let Some(sb) = Superblock::decode(&b).ok().and_then(accept) {
-                return Ok(Volume { dev, sb, sb_source: SbSource::Primary });
+        // An ordinary device is its own single member. A multi-card volume
+        // is opened on a `MultiDev` of its members: any present member's
+        // superblock describes all of them.
+        let members = dev.members();
+        for (i, m) in members.iter().enumerate() {
+            if m.state == MemberState::Missing {
+                continue;
             }
-        }
-        let mut s = MIN_SEG_SIZE as u64;
-        while s <= MAX_SEG_SIZE as u64 {
-            // SB1 is at the start of the last whole segment of the device as
-            // formatted; assumes the device size hasn't changed since mkfs.
-            if size / s >= 4 {
-                let off = (size / s - 1) * s;
-                if dev.read_at(&mut b, off).is_ok() {
-                    if let Some(sb) = Superblock::decode(&b).ok().and_then(accept) {
-                        if sb.seg_size as u64 == s && sb.sb1_seg() * s == off {
-                            return Ok(Volume { dev, sb, sb_source: SbSource::Backup });
-                        }
-                    }
-                }
+            let Some((sb, primary)) = crate::multi::read_superblock(&dev, m.base, m.size) else { continue };
+            let fits = if sb.is_multi() {
+                sb.member_idx as usize == i
+                    && sb.members.len() == members.len()
+                    && sb.members.iter().zip(&members).all(|(a, b)| a.dev_bytes == b.size)
+            } else {
+                members.len() == 1
+            };
+            if !fits {
+                return Err(Error::Geometry(format!(
+                    "this is member {} of a {}-card volume: open its members together (MultiDev::open)",
+                    sb.member_idx,
+                    sb.members.len().max(1)
+                )));
             }
-            s *= 2;
+            let sb_source = if primary { SbSource::Primary } else { SbSource::Backup };
+            let bases = members.iter().map(|m| m.base).collect();
+            return Ok(Volume { dev, sb, sb_source, bases });
         }
         Err(Error::NoSuperblock)
     }
@@ -291,8 +396,20 @@ impl<D: BlockDev> Volume<D> {
         if idx >= self.idx_space(log_id)? {
             return Err(Error::Geometry(format!("segment {idx} out of range for log {log_id}")));
         }
+        Ok(self.geom(l).off(idx))
+    }
+
+    /// How `log`'s segment indexes map to device offsets.
+    pub(crate) fn geom(&self, l: &LogDesc) -> Geom {
+        let seg = self.sb.seg_size as u64;
         let first = if self.sb.is_pool() { 1 } else { l.first_seg as u64 };
-        Ok((first + idx as u64) * self.sb.seg_size as u64)
+        let m = self.sb.members.iter().zip(&self.bases);
+        Geom { seg, base: first * seg, members: m.map(|(m, b)| (m.first_seg, m.nsegs, b + seg)).collect() }
+    }
+
+    /// State of every member (one `Ok` for a single device).
+    pub fn member_states(&self) -> Vec<MemberState> {
+        self.dev.members().iter().map(|m| m.state).collect()
     }
 
     /// Pool volumes: the header at data-area index `idx` if it is a valid

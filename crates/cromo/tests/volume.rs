@@ -68,6 +68,7 @@ fn seg_header(seq: u64, idx: u32, uuid: [u8; 16]) -> SegHeader {
         tracks: vec![TrackPtrs::default()],
         rec_cum_ns: 0,
         policy: Default::default(),
+        hints: Vec::new(),
     }
 }
 

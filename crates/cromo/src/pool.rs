@@ -11,9 +11,9 @@
 //! durations, so nothing about allocation is stored: after a crash the
 //! writer probes the table and computes it again.
 
-use cromo_format::{Policy, SegHeader};
+use cromo_format::{LogHint, Policy, SegHeader};
 
-use crate::dev::BlockDev;
+use crate::dev::{BlockDev, MemberState};
 use crate::recover::{Head, LiveMap, Run, VERIFY_WINDOW, zone_head};
 use crate::volume::{Result, Volume};
 
@@ -50,22 +50,28 @@ impl ZoneTable {
         let sb = vol.superblock();
         let mut t = ZoneTable { zone_segs: sb.zone_segs, data_segs: sb.data_segs() as u32, zones: Vec::new() };
         for z in 0..sb.nzones() {
-            let (start, len) = t.range(z);
-            let found = (0..len.min(VERIFY_WINDOW + 1)).find_map(|k| {
-                let h = vol.probe_any(start + k)?;
-                // A base below 1 can't be: sequence numbers start at 1.
-                (h.seg_seq > k as u64).then_some((k, h))
-            });
-            t.zones.push(found.map(|(k, h)| Zone {
-                owner: h.log_id,
-                base: h.seg_seq - k as u64,
-                rec_cum: h.rec_cum_ns,
-                policy: h.policy,
-                first_k: k,
-                hdr: h,
-            }));
+            let zone = t.probe_zone(vol, z);
+            t.zones.push(zone);
         }
         Ok(t)
+    }
+
+    /// Read zone `z`'s owner from the device.
+    pub fn probe_zone<D: BlockDev>(&self, vol: &Volume<D>, z: u32) -> Option<Zone> {
+        let (start, len) = self.range(z);
+        let found = (0..len.min(VERIFY_WINDOW + 1)).find_map(|k| {
+            let h = vol.probe_any(start + k)?;
+            // A base below 1 can't be: sequence numbers start at 1.
+            (h.seg_seq > k as u64).then_some((k, h))
+        });
+        found.map(|(k, h)| Zone {
+            owner: h.log_id,
+            base: h.seg_seq - k as u64,
+            rec_cum: h.rec_cum_ns,
+            policy: h.policy,
+            first_k: k,
+            hdr: h,
+        })
     }
 
     /// `(first segment index, segments)` of zone `z`. The last zone may be short.
@@ -148,17 +154,73 @@ fn owed(retain: u64, now: u64, next_start: u64) -> u64 {
 ///
 /// Another log's newest zone is never taken.
 pub fn choose(table: &ZoneTable, policies: &[Policy], now: &[u64], log: u16, avoid: &[u32]) -> Option<Choice> {
+    choose_placed(table, policies, now, log, avoid, None)
+}
+
+/// Where zones lie in a multi-card volume, for [`choose_placed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Members {
+    /// First zone of each member, in order.
+    pub first_zone: Vec<u32>,
+    pub state: Vec<MemberState>,
+    /// Wear of each member, percent of life used (§10); 0 if unknown.
+    pub wear: Vec<u8>,
+}
+
+impl Members {
+    pub fn member_of(&self, zone: u32) -> usize {
+        self.first_zone.partition_point(|&f| f <= zone).saturating_sub(1)
+    }
+}
+
+/// [`choose`] for a multi-card volume (R4.8). Zones on members that are
+/// not writable (missing, failed or worn out) are left alone: they are
+/// neither free nor anyone's to give up. Among free zones, a log prefers a
+/// member that holds no other log's newest zone, and a guaranteed log
+/// prefers the least worn member before that.
+pub fn choose_placed(
+    table: &ZoneTable,
+    policies: &[Policy],
+    now: &[u64],
+    log: u16,
+    avoid: &[u32],
+    members: Option<&Members>,
+) -> Option<Choice> {
+    let masked: ZoneTable;
+    let mut avoid = avoid;
+    let all_avoid: Vec<u32>;
+    let mut table = table;
+    if let Some(m) = members.filter(|m| m.state.iter().any(|s| *s != MemberState::Ok)) {
+        let dead = |z: u32| m.state[m.member_of(z)] != MemberState::Ok;
+        let mut t = table.clone();
+        let mut a = avoid.to_vec();
+        for z in (0..t.zones.len() as u32).filter(|z| dead(*z)) {
+            t.zones[z as usize] = None;
+            a.push(z);
+        }
+        (masked, all_avoid) = (t, a);
+        (table, avoid) = (&masked, &all_avoid);
+    }
     let ok = |z: u32| !avoid.contains(&z);
     let nlogs = policies.len() as u16;
     let policy = |l: u16| policies[l as usize];
     let now = |l: u16| now[l as usize];
 
-    // 1. Free.
-    if let Some(z) = (0..table.zones.len() as u32).find(|&z| table.zones[z as usize].is_none() && ok(z)) {
-        return Some(Choice { zone: z, shortfall: None });
-    }
     let owned: Vec<Vec<(u32, &Zone)>> = (0..nlogs).map(|l| table.zones_of(l)).collect();
     let zones = |l: u16| &owned[l as usize];
+
+    // 1. Free: the lowest, or in a multi-card volume the best placed.
+    let free = (0..table.zones.len() as u32).filter(|&z| table.zones[z as usize].is_none() && ok(z));
+    let cost = |z: u32| {
+        let Some(m) = members else { return (0, 0) };
+        let on = m.member_of(z);
+        let heads = (0..nlogs).filter(|&l| l != log && zones(l).last().is_some_and(|(hz, _)| m.member_of(*hz) == on));
+        let wear = if matches!(policy(log), Policy::Guaranteed { .. }) { m.wear[on] } else { 0 };
+        (wear, heads.count())
+    };
+    if let Some(z) = free.min_by_key(|&z| (cost(z), z)) {
+        return Some(Choice { zone: z, shortfall: None });
+    }
 
     // 2. Expired, the longest-expired first.
     let expired = (0..nlogs)
@@ -245,11 +307,34 @@ pub struct Pool {
     pub taken: Vec<std::ops::Range<u32>>,
     /// Per log: zones taken while it still owed their footage (R4.7).
     pub shortfalls: Vec<u64>,
+    /// Multi-card volumes: the members, and where every log is (R3.17).
+    pub members: Option<Members>,
+    pub hints: Vec<LogHint>,
 }
 
 impl Pool {
     pub fn choose(&self, log: u16) -> Option<Choice> {
-        choose(&self.table, &self.policies, &self.now, log, &self.avoid)
+        choose_placed(&self.table, &self.policies, &self.now, log, &self.avoid, self.members.as_ref())
+    }
+
+    /// Take the members' current states from the device. A member that has
+    /// come back has its zones read into the table again (R2.14).
+    pub fn sync_members<D: BlockDev>(&mut self, vol: &Volume<D>) {
+        let Some(m) = self.members.as_mut() else { return };
+        let states = vol.member_states();
+        if states == m.state {
+            return;
+        }
+        let back: Vec<usize> = (0..states.len())
+            .filter(|&i| m.state[i] == MemberState::Missing && states[i] != MemberState::Missing)
+            .collect();
+        m.state = states;
+        for i in back {
+            let end = m.first_zone.get(i + 1).copied().unwrap_or(self.table.zones.len() as u32);
+            for z in m.first_zone[i]..end {
+                self.table.zones[z as usize] = self.table.probe_zone(vol, z);
+            }
+        }
     }
 
     /// `log` has made the header of `zone`'s first segment durable.
@@ -293,6 +378,7 @@ mod tests {
             tracks: Vec::new(),
             rec_cum_ns: rec_cum,
             policy: Policy::default(),
+            hints: Vec::new(),
         }
     }
 

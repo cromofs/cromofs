@@ -14,6 +14,8 @@ fn sample_sb() -> Superblock {
             LogDesc { log_id: 1, first_seg: 101, nsegs: 150, name: "main".into() },
         ],
         zone_segs: 0,
+        member_idx: 0,
+        members: Vec::new(),
     }
 }
 
@@ -110,6 +112,7 @@ fn seg_header_roundtrip() {
         tracks: vec![TrackPtrs { last_kf: Some(p), last_rap: Some(p) }, TrackPtrs::default()],
         rec_cum_ns: 0,
         policy: Policy::default(),
+        hints: Vec::new(),
     };
     let b = h.encode().unwrap();
     assert_eq!(SegHeader::decode(&b[..]).unwrap(), SegHeader { crc: hdr_crc_of(&b[..]), ..h.clone() });

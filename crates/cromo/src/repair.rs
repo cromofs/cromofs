@@ -47,7 +47,10 @@ pub fn find_superblocks<D: BlockDev>(dev: &D) -> Vec<Candidate> {
             }
             let Ok(h) = SegHeader::decode(&b) else { continue };
             let Some((sb, block)) = sb_copy_of(&b) else { continue };
-            let at = if sb.is_pool() {
+            let at = if sb.is_multi() {
+                // On this member, at the place its own table gives the index.
+                sb.locate(h.seg_idx).filter(|(m, _)| *m == sb.member_idx as usize).map(|(_, k)| k)
+            } else if sb.is_pool() {
                 Some(1 + h.seg_idx as u64)
             } else {
                 sb.logs

@@ -67,18 +67,31 @@ fn main() -> Result<()> {
         Some(s) => s,
         None => PathBuf::from(format!("/run/cromo/{}.sock", name.as_deref().context("no socket path: give --socket")?)),
     };
-    let [member] = cfg.members.as_slice() else {
-        bail!("{}: exactly one member device is supported", config.display());
-    };
-    // Exclusive: a mounted card, or a second daemon, makes this fail.
-    let dev = FileDev::open_exclusive(member).with_context(|| format!("opening {}", member.display()))?;
-    let direct = dev.is_direct();
+    if cfg.members.is_empty() {
+        bail!("{}: no member devices", config.display());
+    }
+    // Exclusive: a mounted card, or a second daemon, makes this fail. A
+    // member that is absent is left out: the volume runs degraded (R2.14).
+    let mut devs = Vec::new();
+    for m in &cfg.members {
+        match FileDev::open_exclusive(m) {
+            Ok(d) => devs.push(d),
+            Err(e) if cfg.members.len() > 1 && e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("cromod: member {} is absent: running degraded", m.display());
+            }
+            Err(e) => return Err(e).with_context(|| format!("opening {}", m.display())),
+        }
+    }
+    let direct = devs.iter().all(|d| d.is_direct());
+    let dev = cromo::MultiDev::open(devs)?;
+    let member = &cfg.members[0];
     install_signals();
     let listener = Listener::bind(&socket, 0o660).with_context(|| format!("binding {}", socket.display()))?;
     let run = cromod::serve(&cfg, dev, listener, Options::default()).with_context(|| member.display().to_string())?;
     eprintln!(
-        "cromod: recording to {} ({}), {} tracks, socket {}, commit every {} ms",
+        "cromod: recording to {}{} ({}), {} tracks, socket {}, commit every {} ms",
         member.display(),
+        if cfg.members.len() > 1 { format!(" and {} more", cfg.members.len() - 1) } else { String::new() },
         if direct { "O_DIRECT" } else { "buffered" },
         cfg.tracks.len(),
         socket.display(),

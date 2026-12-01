@@ -22,6 +22,17 @@ Why [SPEC.md](SPEC.md) is the way it is: alternatives rejected, bugs found, meas
 
 - **Why fragment?** Every segment is then written completely and sequentially, so the FTL never sees a partially overwritten AU, which would be internal WAF. The alternative is padding a tail gap of up to a whole keyframe (1–3 MB at 4K).
 
+### Multi-card volumes
+
+- **Why strap cards at all.** Two cards double retention and write bandwidth for the price of a slot, and separate volumes cannot share retention: HD on one card and SD on the other wastes whichever fills last.
+- **Why zones, not striping.** Segment `i` on card `i mod N` would punch a hole every `N` segments into every log when a card dies. With whole zones on one card, a lost card costs each log the time ranges of its zones there and nothing else.
+- **Why a composite device.** A global segment index already names a member and an offset, so the only code that must know about members is the address mapping and the allocator. Everything else, including crash recovery, is the single-card code and its tests.
+- **Why every member carries the whole member table.** Any one card must be enough to say what the volume is and which cards are missing, including in a reader that has only that card.
+- **Why a missing member is a range of bad segments.** The format already survives unreadable segments (§7.3); a pulled card is many of them at once. No new reader rule is needed, and a card that returns is simply readable again.
+- **Why a writer jumps its sequence numbers after a degraded mount (R7.29).** Liveness is decided by `seg_seq` alone (R7.25). If the log's newest zones are on the absent card and the writer resumed from the newest it can see, it would reuse numbers that card holds, and on its return two zones would claim the same place in the log. The jump makes everything written without the card sort after everything on it.
+- **Why hints and a time floor, both.** The hints are exact knowledge but can be stale when the only active log lives wholly on the card that then disappears. The clock is independent of what any header knows but may not be set. Each covers the other's gap.
+- **Why one worn-out card does not make the volume read-only.** Its zones are still good footage, and the other cards still record. Only the last writable member takes the volume read-only.
+
 ## 4. Tracks and logs
 
 ### Sizing
