@@ -1,6 +1,8 @@
 # 002: Superblock recovery
 
-Status: **proposed**. Spec references (SPEC §n) are to [SPEC.md](../../SPEC.md).
+Status: **built**: SPEC §7.7 (R7.26–R7.28) and R3.16; tests in `crates/cromo/tests/repair.rs`. Spec references (SPEC §n) are to [SPEC.md](../../SPEC.md).
+
+Built differently from the text below: the copy is 1024 bytes at 1024..2047 (the superblock grew past 576 bytes with pool volumes); the search also samples headers across the device, not only at its ends; and `mkfs` now erases the places where an earlier format's SB1 may lie, because test 3 showed that such a block survived a reformat with another segment size and would have been mounted once SB0 was lost.
 
 Format change: the segment header gains, at offset 1024:
 

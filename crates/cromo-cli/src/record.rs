@@ -46,12 +46,31 @@ const RESYNC_NS: i64 = 2 * NS;
 /// Hold frames this long (by wall time) to put them in order.
 const REORDER_NS: i64 = 1_500_000_000;
 
+/// Where tracks go when the command line doesn't say: the first video
+/// stream to log 1 (`main`), the second to log 0 (`sub`), and audio once,
+/// to `audio_default` (the volume's audio log, [`Volume::audio_default`]),
+/// however many video tiers there are (SPEC R4.1).
+pub fn default_tracks(
+    video: Vec<(u16, u8)>,
+    audio: Option<(u16, u8)>,
+    no_audio: bool,
+    audio_default: (u16, u8),
+) -> TrackMap {
+    let video = if video.is_empty() { vec![(1, 0), (0, 0)] } else { video };
+    (video, if no_audio { None } else { Some(audio.unwrap_or(audio_default)) })
+}
+
+/// (log, track) per video stream, and for audio.
+pub type TrackMap = (Vec<(u16, u8)>, Option<(u16, u8)>);
+
 pub struct RecordArgs<'a> {
     pub target: &'a Path,
     pub input: Option<&'a Path>,
     /// (log, track) per video ES, in PMT order.
     pub video: Vec<(u16, u8)>,
+    /// `--audio`; `None`: the volume's default, unless `no_audio`.
     pub audio: Option<(u16, u8)>,
+    pub no_audio: bool,
     pub commit_ms: u64,
     pub stats_secs: u64,
     pub stats_file: Option<PathBuf>,
@@ -60,6 +79,8 @@ pub struct RecordArgs<'a> {
     /// Query card health (CMD56) this often, if the target is a native SD
     /// card (0: never).
     pub health_secs: u64,
+    /// `--retain`: (log, ns) to guarantee on a pool volume.
+    pub retain: Vec<(u16, u64)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -416,12 +437,15 @@ pub fn record(a: RecordArgs) -> Result<()> {
     let dev = TimedDev { dev, st: Mutex::new(IoStats::default()) };
     let vol = Volume::open(dev).context("not a CromoFS volume (mkfs first)")?;
     let nlogs = vol.superblock().logs.len();
+    let (video, audio) = default_tracks(a.video.clone(), a.audio, a.no_audio, vol.audio_default());
+    let a = RecordArgs { video, audio, ..a };
     for &(l, _) in a.video.iter().chain(a.audio.iter()) {
         if l as usize >= nlogs {
             bail!("no log {l} (volume has {nlogs})");
         }
     }
-    let rec = Recorder::open(vol, WriterConfig::default())?;
+    let mut rec = Recorder::open(vol, WriterConfig::default())?;
+    crate::apply_retain(&mut rec, &a.retain)?;
 
     // Input on its own thread; the main loop also watches for signals.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
@@ -606,7 +630,7 @@ impl HealthPoll {
     }
 }
 
-fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &mut Option<std::fs::File>) {
+fn report<D: BlockDev, W: Write>(r: &Rec<TimedDev<D>>, rp: &Report, last_bytes: &mut u64, out: &mut Option<W>) {
     let mut st = r.rec.volume().dev().st.lock().unwrap();
     let ws = r.rec.total_stats();
     let elapsed = rp.started.elapsed().as_secs_f64();
@@ -634,11 +658,16 @@ fn report(r: &Rec<TimedDev<FileDev>>, rp: &Report, last_bytes: &mut u64, out: &m
     if let Some(f) = out.as_mut() {
         let _ = writeln!(
             f,
-            "{{\"t\":\"{}\",\"elapsed_s\":{elapsed:.1},\"video_frames\":{vf},\"audio_frames\":{af},\"input_bytes\":{},\"payload_bytes\":{},\"device_bytes\":{},\"write_bytes\":{},\"write_MBps\":{rate:.3},\"host_waf\":{:.5},\"commits\":{},\"segments_closed\":{},\"flushes\":{},\"flush_p50_ms\":{p50:.2},\"flush_p99_ms\":{p99:.2},\"flush_max_ms\":{:.2},\"write_ms_total\":{},\"resyncs\":{},\"late\":{},\"bad_video\":{},\"bad_audio\":{},\"ts_dropped\":{},{}\"final\":{final_}}}",
+            "{{\"t\":\"{}\",\"elapsed_s\":{elapsed:.1},\"video_frames\":{vf},\"audio_frames\":{af},\"input_bytes\":{},\"payload_bytes\":{},\"device_bytes\":{},\"pad_bytes\":{},\"abandoned_segments\":{},\"dropped_bytes\":{},\"zones_entered\":{},\"retention_shortfalls\":{},\"write_bytes\":{},\"write_MBps\":{rate:.3},\"host_waf\":{:.5},\"commits\":{},\"segments_closed\":{},\"flushes\":{},\"flush_p50_ms\":{p50:.2},\"flush_p99_ms\":{p99:.2},\"flush_max_ms\":{:.2},\"write_ms_total\":{},\"resyncs\":{},\"late\":{},\"bad_video\":{},\"bad_audio\":{},\"ts_dropped\":{},{}\"final\":{final_}}}",
             timefmt::format(now_ns()),
             rp.input_bytes,
             ws.payload_bytes,
             ws.device_bytes,
+            ws.pad_bytes,
+            ws.abandoned_segments,
+            ws.dropped_bytes,
+            ws.zones_entered,
+            ws.retention_shortfalls,
             st.write_bytes,
             ws.waf(),
             ws.commits,
@@ -695,4 +724,137 @@ fn setup_tracks<D: BlockDev>(r: &mut Rec<D>, d: &Demuxer, a: &RecordArgs) -> Res
         eprintln!("  input audio ({:?}, pid {}) → log {} track {}", es.kind, es.pid, au.log, au.track);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cromo::{MkfsOptions, mkfs};
+
+    /// An in-memory device.
+    struct MemDev(Mutex<Vec<u8>>);
+
+    impl BlockDev for MemDev {
+        fn size(&self) -> u64 {
+            self.0.lock().unwrap().len() as u64
+        }
+        fn read_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+            buf.copy_from_slice(&self.0.lock().unwrap()[off as usize..off as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, buf: &[u8], off: u64) -> std::io::Result<()> {
+            self.0.lock().unwrap()[off as usize..off as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn rec() -> Rec<TimedDev<MemDev>> {
+        let dev = MemDev(Mutex::new(vec![0; 16 << 20]));
+        mkfs(&dev, &MkfsOptions { seg_size: 1 << 20, ..MkfsOptions::new([1; 16], 0) }).unwrap();
+        let dev = TimedDev { dev, st: Mutex::new(IoStats::default()) };
+        Rec {
+            rec: Recorder::open(Volume::open(dev).unwrap(), WriterConfig::default()).unwrap(),
+            clock: WallClock { anchor: None, resyncs: 0 },
+            heap: BinaryHeap::new(),
+            seq: 0,
+            newest: i64::MIN,
+            last_wall: vec![i64::MIN; 2],
+            video: Vec::new(),
+            audio: None,
+            cnt: Counters::default(),
+            commit_ns: NS,
+            last_commit: i64::MIN,
+            want_commit: false,
+        }
+    }
+
+    /// Feed 6 s of 30 fps video (a keyframe every 2.5 s) into log 1, one
+    /// frame at a time; returns the frames after which a commit happened.
+    fn feed(r: &mut Rec<TimedDev<MemDev>>) -> Vec<(usize, bool)> {
+        let mut commits = Vec::new();
+        for i in 0..180usize {
+            let key = i % 75 == 0;
+            let wall = 1_700_000_000 * NS + i as i64 * NS / 30;
+            let pts = i as i64 * 3000;
+            let ftype = if key { FType::Key } else { FType::Other };
+            r.hold(Held { wall, seq: i as u64, log: 1, track: 0, ftype, pts, dts: pts, data: vec![i as u8; 2000] });
+            let before = r.rec.total_stats().commits;
+            r.release(true).unwrap();
+            if r.rec.total_stats().commits > before {
+                commits.push((i, key));
+            }
+        }
+        commits
+    }
+
+    // spec: R5.5
+    #[test]
+    fn commits_every_interval_and_after_each_keyframe() {
+        let commits = feed(&mut rec());
+        // After every keyframe (frames 0, 75, 150), and otherwise 1 s (30
+        // frames) after the previous commit.
+        let at: Vec<usize> = commits.iter().map(|c| c.0).collect();
+        assert_eq!(at, [0, 30, 60, 75, 105, 135, 150]);
+    }
+
+    // spec: R6.6
+    #[test]
+    fn stats_line_carries_the_metrics() {
+        let mut r = rec();
+        feed(&mut r);
+        let rp = Report {
+            started: Instant::now(),
+            last_report: Instant::now(),
+            input_bytes: 0,
+            ts_dropped: 0,
+            final_: true,
+            health: None,
+        };
+        let mut out = Some(Vec::new());
+        report(&r, &rp, &mut 0, &mut out);
+        let line = String::from_utf8(out.unwrap()).unwrap();
+        for key in [
+            "flush_p50_ms",
+            "flush_p99_ms",
+            "flush_max_ms",
+            "device_bytes",
+            "pad_bytes",
+            "host_waf",
+            "write_ms_total",
+            "abandoned_segments",
+            "dropped_bytes",
+            "zones_entered",
+            "retention_shortfalls",
+        ] {
+            assert!(line.contains(&format!("\"{key}\":")), "{key} missing from {line}");
+        }
+        assert!(line.contains("\"commits\":7,"), "{line}");
+        assert!(line.trim_end().ends_with("\"final\":true}"));
+    }
+
+    // spec: R4.1
+    #[test]
+    fn audio_goes_once_to_the_audio_log() {
+        // A default volume has a log named `audio`: audio is its track 0.
+        let dev = MemDev(Mutex::new(vec![0; 64 << 20]));
+        cromo::mkfs(&dev, &cromo::MkfsOptions { seg_size: 1 << 20, ..cromo::MkfsOptions::new([1; 16], 0) }).unwrap();
+        let ad = Volume::open(&dev).unwrap().audio_default();
+        assert_eq!(ad, (2, 0));
+        // Two video tiers by default, any number when given: one audio destination.
+        assert_eq!(default_tracks(vec![], None, false, ad), (vec![(1, 0), (0, 0)], Some((2, 0))));
+        assert_eq!(default_tracks(vec![(1, 0), (0, 0), (0, 2)], None, false, ad).1, Some((2, 0)));
+        assert_eq!(default_tracks(vec![], None, true, ad).1, None);
+        assert_eq!(default_tracks(vec![], Some((0, 3)), false, ad).1, Some((0, 3)));
+        // A volume without an audio log (as before): track 1 of log 0.
+        let old = cromo::MkfsOptions {
+            seg_size: 1 << 20,
+            logs: vec![("sub".into(), 41), ("main".into(), 59)],
+            ..cromo::MkfsOptions::new([1; 16], 0)
+        };
+        cromo::mkfs(&dev, &old).unwrap();
+        assert_eq!(Volume::open(&dev).unwrap().audio_default(), (0, 1));
+    }
 }

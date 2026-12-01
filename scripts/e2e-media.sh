@@ -39,9 +39,13 @@ ff -f lavfi -i testsrc2=size=1280x720:rate=30 -t 30 -c:v libx265 \
 check() {
   local n idx
   n=$(wc -l <"$2" | tr -d ' ')
-  idx=$(grep -n -m1 "$(head -1 "$2")" "$3" | cut -d: -f1)
-  [ "$((idx - 1))" = "$4" ] || { echo "FAIL $1: starts at source index $((idx - 1)), expected $4"; exit 1; }
-  sed -n "${idx},$((idx + n - 1))p" "$3" | cmp -s - "$2" || { echo "FAIL $1: content differs"; exit 1; }
+  # Compare at the expected index: a first-match search is wrong when units
+  # repeat (the sine tone's AAC packets recur every 75).
+  if ! sed -n "$(($4 + 1)),$(($4 + n))p" "$3" | cmp -s - "$2"; then
+    idx=$(grep -n -m1 "$(head -1 "$2")" "$3" | cut -d: -f1)
+    echo "FAIL $1: differs from source index $4 (first unit found at index $((${idx:-0} - 1)))"
+    exit 1
+  fi
   echo "ok   $1: $n units from source index $4, bit-identical"
 }
 

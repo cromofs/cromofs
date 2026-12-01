@@ -21,8 +21,8 @@ pub struct IngestArgs<'a> {
     pub log: u16,
     pub track: u8,
     pub audio: Option<&'a Path>,
-    pub audio_log: u16,
-    pub audio_track: u8,
+    /// `(log, track)` for audio; `None`: the volume's default.
+    pub audio_dest: Option<(u16, u8)>,
     pub start_ns: Option<i64>,
     pub commit_ms: u64,
 }
@@ -91,11 +91,13 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
     evs.sort_by_key(|(t, _)| *t);
 
     let dev = FileDev::open(a.target, true).with_context(|| format!("opening {}", a.target.display()))?;
-    let mut rec = Recorder::open(Volume::open(dev)?, WriterConfig::default())?;
+    let vol = Volume::open(dev)?;
+    let (audio_log, audio_track) = a.audio_dest.unwrap_or(vol.audio_default());
+    let mut rec = Recorder::open(vol, WriterConfig::default())?;
     if let Some(c) = acfg {
         rec.set_track(
-            a.audio_log,
-            a.audio_track,
+            audio_log,
+            audio_track,
             TrackInfo {
                 kind: TrackKind::Audio,
                 codec: *b"mp4a",
@@ -140,8 +142,8 @@ pub fn ingest(a: IngestArgs) -> Result<()> {
             Ev::Audio(k, f) => {
                 let pts = *k as i64 * adts::FRAME_SAMPLES as i64;
                 rec.append(
-                    a.audio_log,
-                    &Frame { track_id: a.audio_track, ftype: FType::Other, pts, dts: pts, wall_ns: *wall, data: f },
+                    audio_log,
+                    &Frame { track_id: audio_track, ftype: FType::Other, pts, dts: pts, wall_ns: *wall, data: f },
                 )?;
                 false
             }
@@ -177,11 +179,12 @@ pub fn ls(target: &Path) -> Result<()> {
         let rd = LogReader::open(&vol, l.log_id)?;
         let ix = rd.index();
         println!(
-            "log {} '{}': {} live of {} segments, {} scanned",
+            "log {} '{}': {} live of {} segments{}, {} scanned",
             l.log_id,
             l.name,
             ix.entries.len(),
-            l.nsegs,
+            vol.idx_space(l.log_id)?,
+            if vol.is_pool() { " in the pool" } else { "" },
             ix.entries.iter().filter(|e| !e.summary_usable).count()
         );
         for (id, si) in rd.latest_tracks() {

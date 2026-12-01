@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use cromo_format::{BLOCK_SIZE, FType, REC_HDR_SIZE, SegHeader, rflags};
 
 use crate::dev::BlockDev;
-use crate::recover::find_head;
-use crate::volume::{Result, ScannedRecord, SegProbe, Volume, scan_segment};
+use crate::recover::{LiveMap, live_map};
+use crate::volume::{Result, ScannedRecord, SegProbe, Volume, scan_segment_padded};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogFrame {
@@ -51,26 +51,28 @@ pub struct LogContents {
     pub segments: Vec<(u32, u64)>,
 }
 
-/// Live segments of a log in write order: walk the ring from just after the
-/// head, keeping current headers whose seq strictly increases and lies in the
-/// live window `(head_seq − nsegs, head_seq]`.
+/// Live segments of a log in write order: every position of its
+/// [`LiveMap`] whose header is current and carries the sequence number that
+/// belongs there.
 ///
 /// The writer advances segment index and seq together (also when abandoning
-/// a segment), so a ring of n segments can only hold seqs in that window. An
-/// older header belongs to a segment whose overwrite was lost in a crash; its
-/// remaining content was already reclaimed and must stay invisible, or it
-/// could reappear depending on where the ring walk starts.
+/// a segment), so each live seq has one position: in a ring of n segments,
+/// the last n seqs; in a pool volume, `base + k` at offset `k` of each of the
+/// log's zones. Any other header belongs to a segment whose overwrite was
+/// lost in a crash, or to an earlier tenancy of the zone; its content was
+/// already reclaimed and must stay invisible.
 pub fn live_segments<D: BlockDev>(vol: &Volume<D>, log_id: u16) -> Result<Vec<(u32, SegHeader)>> {
-    let n = vol.log(log_id)?.nsegs;
-    let Some(head) = find_head(vol, log_id)? else { return Ok(Vec::new()) };
-    let oldest_live = head.hdr.seg_seq.saturating_sub(n as u64 - 1);
+    match live_map(vol, log_id)? {
+        Some(map) => live_in(vol, log_id, &map),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn live_in<D: BlockDev>(vol: &Volume<D>, log_id: u16, map: &LiveMap) -> Result<Vec<(u32, SegHeader)>> {
     let mut out: Vec<(u32, SegHeader)> = Vec::new();
-    for k in 1..=n {
-        let i = (head.idx + k) % n;
+    for (seq, i) in map.iter() {
         if let SegProbe::Cur(h) = vol.probe(log_id, i)? {
-            if (oldest_live..=head.hdr.seg_seq).contains(&h.seg_seq)
-                && out.last().is_none_or(|(_, p)| h.seg_seq > p.seg_seq)
-            {
+            if h.seg_seq == seq {
                 out.push((i, h));
             }
         }
@@ -103,7 +105,7 @@ pub(crate) fn load_segment<D: BlockDev>(vol: &Volume<D>, log_id: u16, idx: u32, 
     if hdr.vol_uuid != vol.superblock().vol_uuid || hdr.log_id != log_id || hdr.seg_idx != idx || hdr.seg_seq != seq {
         return None;
     }
-    let records = scan_segment(&data, seq).records;
+    let records = scan_segment_padded(&data, seq, vol.superblock().pad_unit).records;
     let epochs = tag_epochs(&hdr, &records);
     Some(LoadedSeg { idx, hdr, data, records, epochs })
 }

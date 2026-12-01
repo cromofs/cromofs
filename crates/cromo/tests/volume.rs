@@ -22,8 +22,10 @@ fn small_dev() -> SimDev {
 fn mkfs_then_open() {
     let d = small_dev();
     let sb = mkfs(&d, &opts()).unwrap();
-    assert_eq!(sb.logs.len(), 2);
+    assert_eq!(sb.logs.len(), 3);
     assert_eq!(sb.logs.iter().map(|l| l.nsegs).sum::<u32>(), 62);
+    // 3% of 62 segments is one: no log gets fewer than two.
+    assert_eq!(sb.logs.iter().map(|l| l.nsegs).collect::<Vec<_>>(), [24, 36, 2]);
     let v = Volume::open(&d).unwrap();
     assert_eq!(v.superblock(), &sb);
     assert_eq!(v.sb_source(), SbSource::Primary);
@@ -64,6 +66,8 @@ fn seg_header(seq: u64, idx: u32, uuid: [u8; 16]) -> SegHeader {
         dir_every: 0,
         crc: 0,
         tracks: vec![TrackPtrs::default()],
+        rec_cum_ns: 0,
+        policy: Default::default(),
     }
 }
 

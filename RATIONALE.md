@@ -14,6 +14,8 @@ Why [SPEC.md](SPEC.md) is the way it is: alternatives rejected, bugs found, meas
 
 - **`mkfs` zeroes the first 64 KiB and the tail.** Those areas are where foreign partition tables and signatures live; a stale backup GPT could otherwise be "repaired" over SB0.
 
+- **Superblock copies (R3.16).** The header block is written anyway, so a copy of the superblock in it costs nothing, and it removes the one single point of failure in the layout: both superblocks gone with every segment intact. Mount ignores the copies so that a stale one can never change what a healthy volume mounts as; only the explicit repair reads them, and it accepts a copy only where the header's own position agrees with the copy's layout, which is what tells a reformatted card's new headers from its old ones.
+
 ## 3. Segment format
 
 ### 3.4 Fragmentation
@@ -31,32 +33,53 @@ Why [SPEC.md](SPEC.md) is the way it is: alternatives rejected, bugs found, meas
 | 1080p | 6 Mb/s | 1 Mb/s | 64 kb/s | 58.5% / 39% / 2.5% | ~2.3 d / ~9 d |
 | 4K | 16 Mb/s | 1 Mb/s | 64 kb/s | 79% / 19.7% / 1.3% | ~1.1 d / ~4.6 d |
 
-Default `mkfs` logs become `sub:39 main:58 audio:3` (audio slightly over its share, so it outlives SD).
+Default `mkfs` logs are `sub:39 main:58 audio:3` (audio slightly over its share, so it outlives SD).
 
-(This table assumes audio in its own log, [proposal 003](docs/proposals/003-audio-log.md).)
+- **Why audio has its own log.** Independent retention (not a side effect of the SD tier's share), independent policy (audio is legally sensitive: its log can be left out at `mkfs`, kept shorter, wiped or keyed separately), audio without video and the reverse, and every video tier is then just an alternate. The cost was padding, which lagging commits remove (§6), and a third open allocation unit, whose effect on the card's internal WAF is still to be measured ([open questions](docs/open-questions.md)).
 
 **Endurance**: 240 TBW over 3 years ≈ 20 Mb/s average. The 4K profile (about 17 Mb/s) is inside that, with little margin. `mkfs` and the daemon should report the projected lifetime from configured rates.
+
+### Pooled zones
+
+- **Why zones and not finer.** A zone is the unit that changes hands, so its size sets three costs: the stale part of each log's newest zone (half a zone on average), how much a best-effort log loses at once, and how far a guaranteed log overshoots (up to two zones). At 1 GiB on the 256 GB card that is under 1% stale, about 24 min of 6 Mb/s HD per handover and up to about 8 h of extra SD at 576 kb/s. Fifty 5 GB partitions would be the same design with 2–4% stale and 1.9 h of HD lost per step; the only gain is a mount 55 ms shorter.
+- **Why no allocation map.** Every header already names its log. Ownership read from the zone's first header needs no mutable metadata (R1.2), and changing owner is one header write made durable by the barrier that exists anyway.
+- **Why a zone is entered only at its first segment (R4.5).** If the first segment's write fails and the writer went on at the second, the previous owner's header could remain in the first, and mount would give the zone back to them. Giving the zone up keeps "first valid header = owner" true without a second mechanism. The zone is then left alone until restart because a failing write can block for seconds, and a free zone would otherwise be tried again at every allocation.
+- **Why recorded duration (R8.5).** A guarantee measured by the wall clock fails at the first clock jump: one step to 2099 would make every zone look expired and hand the guaranteed footage to HD. Counting the steps between frames, capped at 2 s, also means that a camera off for three days still holds 30 days of footage, not 27.
+- **Why "per unit of weight" by retained time.** Best-effort logs then converge to retention in proportion to their weights whatever their bitrates, which is what a user asks for ("keep HD and the wide camera equally long").
+- **Why `min_zones`.** Without it a guaranteed log with too large a `T` would take a best-effort log down to nothing. With it the guaranteed log reports a shortfall instead, and the best-effort log keeps at least one full zone behind the one it writes.
+- **Sizing: 30 days of SD on the test card.**
+
+  | SD video + AAC | 30 days takes | HD (6 Mb/s) gets | HD retention |
+  |---|---|---|---|
+  | 1.06 Mb/s (the default sub profile) | 343 GB | doesn't fit | — |
+  | 576 kb/s (512 + 64) | 187 GB | ≈ 61 GB | ≈ 23 h |
+  | 758 kb/s | 246 GB | `min_zones` only | ≈ 45 min |
+
+  SD plus audio must average under about 750 kb/s for the guarantee to hold, and about 600 kb/s for HD to keep most of a day. VBR is safe in either direction: a busy week takes zones from HD, a quiet one gives them back.
+- **Tests.** The crash suite runs its random workload on pool volumes with the load shifting between a guaranteed and a best-effort log, checks I8 and I9 after every crash, and compares the zone table and binary search with a scan of every header. `tests/pool.rs` has the deterministic cases (handover lost, torn and durable; a failed first segment; a stale header of an earlier tenancy; clock jumps), and the allocator has property tests over random zone tables and rate traces. The checks were tried against deliberately broken code (an expiry test that fires early, `min_zones` ignored, a zone entered at its second segment, a held summary not dropped, the zone base rule not applied) and fail as they should.
 
 ## 6. Commit and durability
 
 - **Flush on Linux.** `fdatasync()` on the block device becomes REQ_PREFLUSH and then an SD cache flush. Whether target kernels enable the SD cache at all is to be verified ([open questions](docs/open-questions.md)); if they don't, writes are durable on completion and the flush is a no-op, which is also correct.
 - **Header barrier.** Without it, a crash could keep some of the new lap's data chunks but lose the new header. The old header and summary would then survive and describe records that were partly overwritten, and readers would trust them (found by the crash tests, as phantom RAPs at the ring tail). Pending writes persist in any order and tear at sector granularity, so the header can't share a write with data. Cost: one flush per segment, about every 0.5–4 s at typical rates, and no extra bytes.
 - **Deferred summary.** A valid summary then implies the whole data area was durable before it, so readers can trust a summary without scanning. Written together, a crash could keep the summary but lose a data chunk. The summary is durable one commit later.
+- **Lagging commits (R6.8).** Padding every commit costs too much on a log whose rate is near `P/T`: audio at about 11 KiB/s on disk padded about 1 KiB a second in the test, and nothing with lagging commits. The age test uses the newest frame's wall time because the writer has no clock of its own; a recorder with no frames arriving has nothing to commit either, and `sync`, `close` and `power_fail` pad regardless.
 - **Power-fail hook (R6.7).** A board with a power-fail interrupt and some hold-up time can save the data appended since the last commit (up to `T`), which a cut would otherwise lose. The call does the least device work that makes it durable: full chunks are already written, so each log has under one chunk left, then one flush. It skips summaries (they would need a second flush, and readers scan a segment without one) and never opens a segment (a header barrier costs another flush). It then refuses writes so that nothing is in flight while the supply collapses: an interrupted program is where a card without full power-loss protection can damage data it already holds. It is optional because nothing relies on it: the crash tests cut power with and without it.
 
 ## 7. Mount and recovery
 
 ### 7.2 Find the head
 
-- **Why the binary search works.** `CUR(i) ∧ seq(i) ≥ s0` is monotone: segments up to the head were written in the current lap, after segment 0, so their seq ≥ s0; segments after it date from the previous lap or were never written. The verification scan covers abandoned segments that still hold stale headers (R7.10).
+- **Why the binary search works.** `CUR(i) ∧ seq(i) ≥ s0` is monotone: segments up to the head were written in the current lap, after segment 0, so their seq ≥ s0; segments after it date from the previous lap or were never written. The verification scan covers abandoned segments that still hold stale headers (R7.10). It reads `K + 1` headers because the writer may abandon `K` segments in a row: the head is then the `K + 1`th. The search for `s0` is bounded the same way, so mounting a never-written log costs `K + 1` reads, not one per segment.
 - **The end of valid data** is where the last flush ended: everything after it postdates it.
 - **Why the chain?** After a resume, the writer may write a record exactly as large as one that was lost. A stale record from before the crash then sits exactly where the next record belongs, with the right `seg_seq`, `rec_idx` and `prev_len`. Only the chain exposes it.
-- **Why resume at `end`?** Resuming at `align_up(end, P)` would leave garbage between `end` and the next record, and every later scan would stop there.
-- **Why this is safe (I4):** commits always end on `P` boundaries, so that block holds no committed data.
+- **Why resume at the next block (R7.6)?** Until lagging commits, every commit ended on a `P` boundary, so the block holding the end of valid data was never durable, and the writer resumed at the end itself and wrote that block again. A lagging commit writes whole blocks whose last one holds the start of a record still in RAM; after a crash that block is durable, holds committed records and the torn one, and must not be rewritten (I4; an interrupted rewrite is also where a card can lose what it held). So the writer starts at the next boundary and the scan steps over the torn gap (R7.5). The record after the gap chains to the last valid one, so a stale record there is rejected like any other. Found by the trace test, which replays every write against I4. Cost: under one block per crash.
+- **A full segment** whose data area ends in a zero-filled gap (R3.8) gets only its summary (R7.8).
 
 ### 7.3 Bad segments
 
 - **Live window.** A header older than `head_seq − n` belongs to a segment whose overwrite was lost in a crash; its remaining content was already reclaimed. Without the rule, reclaimed frames could reappear depending on where the ring walk starts.
+- **The zone base rule (R7.25)** is the live window's counterpart in a pool, where a log has no fixed `n`. It is stricter: every live segment's seq follows from its zone's base, so a stale header never needs an age test.
 - **Skipping is safe** because `seg_seq` is not tied to position; the verification scan tolerates up to K abandoned segments in a row that still carry stale headers.
 - **Summaries bound to their header CRC.** Found on the card: after a reformat, the open head segment showed the old volume's summary, because it had the same `seg_seq` at the same position, and its time range was cut short.
 
@@ -80,6 +103,7 @@ Measured on the test card through the macOS reader, a full build probes 59,611 h
 ## 9. Read path
 
 - **Seek walk-back is short.** Each step is one 4 KiB summary read, and RAPs are dense (≥ 1 per GOP, `SEEK_P` about every 1 s). Header `last_rap`/`last_kf` pointers could make it O(1); not needed yet.
+- **Why switches wait for the target's RAP (R9.14).** Switching at once needs lead-in frames from the target, and a burst of them is the opposite of what a switch down for bandwidth wants; waiting costs at most one RAP interval (about 1 s with `SEEK_P`). Only a forced switch pays for lead-in, because there the alternative is a hole in the picture.
 - **Why the library stops at frames.** Browser playback goes through MSE, Media over QUIC or WebRTC; each wants something different (fMP4 segments, per-frame objects, RTP packets), and what they share is frames in decode order with timing and codec configuration.
 
 ## 10. Health and failure handling

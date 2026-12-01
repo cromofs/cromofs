@@ -65,7 +65,7 @@ impl Gen {
 }
 
 fn recorder(dev: &SimDev) -> Recorder<&SimDev> {
-    Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap()
+    Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4, max_lag_ns: 0 }).unwrap()
 }
 
 // spec: R1.1, R7.14, R8.3, R8.4
@@ -255,7 +255,7 @@ fn directories_make_cold_builds_cheap() {
     // directories then cover only what it wrote itself).
     let nsegs = 600;
     let dev = setup(nsegs);
-    let cfg = WriterConfig { chunk: 16 * 1024, dir_every: 64 };
+    let cfg = WriterConfig { chunk: 16 * 1024, dir_every: 64, max_lag_ns: 0 };
     let mut wall = 1_700_000_000 * SEC;
     let mut n = 0i64;
     for part in 0..2 {
@@ -297,7 +297,9 @@ fn directories_never_vouch_for_the_ring_tail() {
     // the oldest segments must be probed, never taken from a directory.
     let nsegs = 40;
     let dev = setup(nsegs);
-    let mut r = Recorder::open(Volume::open(&dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap();
+    let mut r =
+        Recorder::open(Volume::open(&dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4, max_lag_ns: 0 })
+            .unwrap();
     let mut wall = 1_700_000_000 * SEC;
     let mut n = 0i64;
     while r.position(0).unwrap().next_seq < 3 * nsegs + 7 {

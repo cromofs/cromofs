@@ -50,9 +50,11 @@ impl<'a, D: BlockDev> Logs<'a, D> {
     /// any index changed.
     pub fn refresh(&mut self) -> Result<bool> {
         let mut changed = false;
+        // Pool volumes: one zone-table probe serves every log.
+        let table = if self.vol.is_pool() { Some(crate::pool::ZoneTable::probe(self.vol)?) } else { None };
         for c in &mut self.cells {
             if let Some(rd) = c.get_mut() {
-                changed |= rd.refresh()?;
+                changed |= rd.refresh_in(table.as_ref())?;
             }
         }
         Ok(changed)

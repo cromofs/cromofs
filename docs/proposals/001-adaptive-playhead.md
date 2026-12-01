@@ -1,6 +1,18 @@
 # 001: AdaptivePlayhead
 
-Status: **designed, tests next**. Spec references (SPEC §n) are to [SPEC.md](../../SPEC.md).
+Status: **built**: SPEC §9 "AdaptivePlayhead" (R9.12–R9.19); `crates/cromo/src/adaptive.rs`, tests in `crates/cromo/tests/adaptive.rs`. Spec references (SPEC §n) are to [SPEC.md](../../SPEC.md).
+
+Built differently from the text below:
+
+- **`seek_time(&logs, t)` takes no epoch**: epochs are per log, so one number cannot name a span in every alternate. It uses the latest epoch covering `t`.
+- **`switched`** marks the first frame returned from the new alternate, lead-in included (the text had it on the first displayed frame in one place and on the RAP in another).
+- **The policy type is `AdaptivePolicy`** (`Policy` is the retention policy of pool volumes).
+- **The live edge.** At the end of the index a playhead cannot tell an alternate that stopped from one that is merely not written yet. It treats it as stopped only when another alternate is recorded more than `max_gap` past it (R9.17). So the last `max_gap` of a finished recording is played from the alternate that was current.
+- **After a policy change, and at the live edge**, the target is looked for at every frame, not once per RAP: otherwise a planned switch waits a RAP interval of the current alternate before it even looks, and a live player never finds the target's next RAP, which is not recorded yet.
+- **Sizes are learned late** for an alternate that had recorded nothing when the playhead was made.
+- **Tests** check the properties (continuity, preference, where switches happen, lead-in, policy, ring tail, live, epochs, threads) on randomized HD gap patterns, not against a frame-by-frame oracle; the thread test has no concurrent writer, and the live test checks continuity and a bounded up-switch delay rather than equality with a later read.
+
+Still open: the questions at the end (cross-log ordering in the format, `max_gap`, motion-gated recording in the recorder, an alternate-group id for multi-camera volumes).
 
 One camera recorded at several resolutions, played as one track that uses the best resolution available, within a limit the application sets. Each resolution tier is an **alternate**: a `(log, track)` video track, one of a set of alternate tracks of the same content (an `altGroup` in a MoQ catalog). Today that means log 1 (HD) and log 0 (SD). The HD ring is shorter, so older recording exists only in SD. With motion-gated recording (the recorder writes HD only while there is motion; a recorder feature, not yet built), HD also has gaps. An `AdaptivePlayhead` drives one `Playhead` per alternate and switches between them at random-access points. It does not handle audio: audio is recorded once (SPEC §4), so the application plays it with its own `Playhead`, aligned by `t_key`.
 

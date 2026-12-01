@@ -27,7 +27,11 @@ cromo mkfs /dev/mmcblk0 --dry-run       # show layout only
 # so `mkfs -t cromofs /dev/mmcblk0 …` works too
 sudo ln -s "$(command -v cromo)" /usr/local/sbin/mkfs.cromofs
 sudo mkfs.cromofs -f /dev/mmcblk0
+# Pool volume: logs share 1 GiB zones; SD (log 0) keeps 30 days, HD the rest
+cromo mkfs /dev/mmcblk0 --zone-size 1G --log sd --log hd --force
+cromo record /dev/mmcblk0 --retain 0:30d < feed.ts
 cromo info vol.img
+cromo repair-sb /dev/mmcblk0 [--write]    # both superblocks lost: rebuild from segment headers
 cromo dump vol.img --log 0 [--seg N]
 cromo synth vol.img --log 1 --seconds 60 --bitrate 8M   # record a synthetic track
 

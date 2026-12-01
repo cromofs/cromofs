@@ -1,6 +1,14 @@
 # 003: Audio in its own log; lagging commits
 
-Status: **designed, not implemented**. Spec references (SPEC §n) are to [SPEC.md](../../SPEC.md).
+Status: **built**: SPEC R2.5, R4.1 (layout), R6.8, R6.9 (lagging commits), R7.5, R7.6 (recovery). Spec references (SPEC §n) are to [SPEC.md](../../SPEC.md).
+
+Built differently from the text below:
+
+- **Recovery had to change.** A lagging commit leaves a durable block that holds the start of a record still in RAM. The old resume rule (R7.6: rewrite the block holding the end of valid data) would have rewritten committed data after a crash. The writer now resumes at the next block boundary and scans step over the torn gap (R7.5).
+- **`commit` no longer means "everything is durable"** when `max_lag` > 0: each log has a durable mark (R6.9), and `sync` pads everything.
+- **The age of a tail** is measured against the wall time of the newest frame appended to any log, since the writer has no clock.
+
+Still open: the open-AU measurement below.
 
 ## Layout
 

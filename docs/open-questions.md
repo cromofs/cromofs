@@ -11,7 +11,14 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
 - **Index build time** on large cards (SPEC §7.4): about 20 s for 60 k segments on the macOS reader. Coalesced and parallel reads are not yet implemented.
 - **Encoder support for `SEEK_P`**: which target SoC encoders can emit long-term-reference P-frames, and how to get frame-type metadata from them.
 - **Disabling the card cache via CMD49**: a later experiment.
-- **v2**: protected/event clips (copy to a separate log), encryption (designed in [proposal 009](proposals/009-encryption.md); milestone M5), pooled logs with guaranteed retention (designed in [proposal 005](proposals/005-pooled-zones.md)), FEC parity segments, kernel module.
+- **v2**: protected/event clips (copy to a separate log), encryption (designed in [proposal 009](proposals/009-encryption.md); milestone M5), maximum retention for pooled logs (not covered by [proposal 005](proposals/005-pooled-zones.md)), FEC parity segments, kernel module.
+- **Open allocation units with three logs** (SPEC R2.5): `sub`, `main` and `audio` keep three AUs open (plus briefly a closed segment's summary block). Measure on the test card whether its FTL keeps internal WAF near 1 with three interleaved sequential streams: soak with all three and compare the wear counter per TB written with the two-log soak.
+- **Pool volumes** (SPEC §4):
+  - `LogReader::refresh` reads the whole zone table each time (233 reads on the test card, about 70 ms in a native slot). A live player that refreshes several times a second may want a cheaper check, e.g. re-reading only the head zone and the oldest zone's first header.
+  - Stale space: each log's newest zone is on average half stale. Not measured on a card.
+  - Not exercised on the card or in the soak test yet; `scripts/soak.sh` uses a fixed volume.
+  - `mkfs` and the recorder do not yet report a guaranteed log's projected footprint or the best-effort logs' projected retention from measured rates.
+  - `cromo ingest` has no `--retain`; `cromo record` and `cromo synth` do.
 
 ## Gaps between the original design and the code
 
@@ -21,4 +28,6 @@ Found when the spec was rewritten as rules; the design described these, the code
 - **`durable_upto` and waiters**: a per-log `(seg_seq, rec_idx)` durable mark with wake-ups after each commit, for publishers that need to know what is durable (`cromod`'s `SYNC`, [proposal 004](proposals/004-cromod.md), needs it).
 - **A writer thread with a bounded frame channel** between publishers and the recorder. Today the `Recorder` is single-threaded and its caller owns it; `cromod` would add the channel.
 - **A `segment_abandoned` event**: abandonments are counted (`abandoned_segments`), not emitted as events.
+- **Health metrics (SPEC R10.6)**: the recorder's stats carry flush latency, host WAF, pad bytes, abandoned segments and dropped bytes. Not built: write latency per chunk (only the total write time), counts of CRC failures in scans and reads, counts of `ERR` probes, and a projected end of life.
+- **Recorder timing is not checked end to end**: `scripts/e2e-record.sh` exports raw streams, which carry no timestamps, so it no longer checks pts spacing as it did through MP4. Only the 33-bit pts unwrap has a unit test (`cromo-media::ts`); a check needs a frame listing with timestamps from the CLI. `cromo health` (R10.4) has no test: it needs a card in a native slot.
 

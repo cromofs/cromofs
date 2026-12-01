@@ -138,10 +138,12 @@ struct SuperblockRaw {
     dev_bytes: U64,
     created_ns: U64,
     logs: [LogDescRaw; MAX_LOGS],
+    zone_segs: U32,
 }
 
 const _: () = assert!(size_of::<LogDescRaw>() == 64);
-const _: () = assert!(size_of::<SuperblockRaw>() == 64 + 64 * MAX_LOGS);
+const _: () = assert!(size_of::<SuperblockRaw>() == 64 + 64 * MAX_LOGS + 4);
+const _: () = assert!(size_of::<SuperblockRaw>() <= 1024);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogDesc {
@@ -161,9 +163,33 @@ pub struct Superblock {
     pub created_ns: u64,
     pub compat: u32,
     pub logs: Vec<LogDesc>,
+    /// Pool volume (§2, R2.11): segments per zone; 0 = every log owns a
+    /// fixed range (`first_seg`, `nsegs`). In a pool volume those are 0.
+    pub zone_segs: u32,
+}
+
+/// Superblock `incompat` bits.
+pub mod incompat {
+    /// The data area is a pool of zones shared by the logs.
+    pub const POOL: u32 = 1 << 0;
+    pub const KNOWN: u32 = POOL;
 }
 
 impl Superblock {
+    pub fn is_pool(&self) -> bool {
+        self.zone_segs > 0
+    }
+
+    /// Segments between SB0 and SB1.
+    pub fn data_segs(&self) -> u64 {
+        self.total_segs() - 2
+    }
+
+    /// Zones in a pool volume (the last one may be short); 0 otherwise.
+    pub fn nzones(&self) -> u32 {
+        if self.zone_segs == 0 { 0 } else { self.data_segs().div_ceil(self.zone_segs as u64) as u32 }
+    }
+
     /// Number of whole segments on the device.
     pub fn total_segs(&self) -> u64 {
         self.dev_bytes / self.seg_size as u64
@@ -191,10 +217,28 @@ impl Superblock {
         if total < 4 {
             return Err(Invalid("device too small"));
         }
+        if self.is_pool() {
+            if self.data_segs() > u32::MAX as u64 {
+                return Err(Invalid("too many segments"));
+            }
+            // Every log needs a zone to write and one more to move into.
+            if (self.nzones() as usize) < 2 * self.logs.len() {
+                return Err(Invalid("too few zones"));
+            }
+        }
         let mut next_free = 1u64; // segment 0 is SB0
         for (i, l) in self.logs.iter().enumerate() {
             if l.log_id as usize != i {
                 return Err(Invalid("log_id"));
+            }
+            if l.name.len() > LOG_NAME_LEN {
+                return Err(Invalid("log name"));
+            }
+            if self.is_pool() {
+                if l.first_seg != 0 || l.nsegs != 0 {
+                    return Err(Invalid("pool log range"));
+                }
+                continue;
             }
             if l.nsegs < 2 {
                 return Err(Invalid("log nsegs"));
@@ -203,9 +247,6 @@ impl Superblock {
                 return Err(Invalid("log overlap"));
             }
             next_free = l.first_seg as u64 + l.nsegs as u64;
-            if l.name.len() > LOG_NAME_LEN {
-                return Err(Invalid("log name"));
-            }
         }
         if next_free > self.sb1_seg() {
             return Err(Invalid("logs overlap SB1"));
@@ -226,6 +267,8 @@ impl Superblock {
         raw.compat.set(self.compat);
         raw.dev_bytes.set(self.dev_bytes);
         raw.created_ns.set(self.created_ns);
+        raw.zone_segs.set(self.zone_segs);
+        raw.incompat.set(if self.is_pool() { incompat::POOL } else { 0 });
         for (r, l) in raw.logs.iter_mut().zip(&self.logs) {
             r.log_id.set(l.log_id);
             r.first_seg.set(l.first_seg);
@@ -244,8 +287,12 @@ impl Superblock {
         if raw.version.get() != VERSION {
             return Err(FormatError::Version(raw.version.get()));
         }
-        if raw.incompat.get() != 0 {
+        if raw.incompat.get() & !incompat::KNOWN != 0 {
             return Err(FormatError::Incompat(raw.incompat.get()));
+        }
+        let pool = raw.incompat.get() & incompat::POOL != 0;
+        if pool != (raw.zone_segs.get() != 0) {
+            return Err(FormatError::Invalid("zone_segs"));
         }
         if raw.sector_size.get() != SECTOR_SIZE {
             return Err(FormatError::Invalid("sector_size"));
@@ -268,6 +315,7 @@ impl Superblock {
             created_ns: raw.created_ns.get(),
             compat: raw.compat.get(),
             logs,
+            zone_segs: raw.zone_segs.get(),
         };
         sb.validate()?;
         Ok(sb)
@@ -349,10 +397,67 @@ struct SegHeaderRaw {
     epoch: U32,
     rsvd1: U32,
     tracks: [TrackPtrsRaw; MAX_TRACKS],
+    rec_cum_ns: U64,
+    policy: PolicyRaw,
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy)]
+#[repr(C)]
+struct PolicyRaw {
+    class: u8,
+    rsvd: u8,
+    min_zones: U16,
+    weight: U32,
+    retain_ns: U64,
+}
+
+/// A log's retention policy in a pool volume (§4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// Keep whatever space the guaranteed logs leave, shared between
+    /// best-effort logs by `weight`; never fewer than `min_zones` zones.
+    BestEffort { weight: u32, min_zones: u16 },
+    /// Keep at least the newest `retain_ns` of recorded footage.
+    Guaranteed { retain_ns: u64 },
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy::BestEffort { weight: 1, min_zones: 2 }
+    }
+}
+
+impl Policy {
+    fn to_raw(self) -> PolicyRaw {
+        let mut r = PolicyRaw::new_zeroed();
+        match self {
+            Policy::BestEffort { weight, min_zones } => {
+                r.weight.set(weight);
+                r.min_zones.set(min_zones);
+            }
+            Policy::Guaranteed { retain_ns } => {
+                r.class = 1;
+                r.retain_ns.set(retain_ns);
+            }
+        }
+        r
+    }
+
+    /// All zeros (a header written before policies existed, or outside a
+    /// pool) reads as the default.
+    fn from_raw(r: &PolicyRaw) -> Result<Self> {
+        match r.class {
+            0 if r.weight.get() == 0 => Ok(Policy::default()),
+            0 => Ok(Policy::BestEffort { weight: r.weight.get(), min_zones: r.min_zones.get() }),
+            1 => Ok(Policy::Guaranteed { retain_ns: r.retain_ns.get() }),
+            _ => Err(FormatError::Invalid("policy class")),
+        }
+    }
 }
 
 const _: () = assert!(size_of::<PtrRaw>() == 24);
-const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_TRACKS);
+const _: () = assert!(size_of::<SegHeaderRaw>() == 64 + 48 * MAX_TRACKS + 24);
+const _: () = assert!(std::mem::offset_of!(SegHeaderRaw, rec_cum_ns) == 832);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegHeader {
@@ -361,7 +466,7 @@ pub struct SegHeader {
     pub vol_uuid: [u8; 16],
     /// Per-log, strictly increasing, starts at 1, never reused.
     pub seg_seq: u64,
-    /// Physical index within the log.
+    /// Physical index within the log; in a pool volume, within the data area.
     pub seg_idx: u32,
     pub t_first: i64,
     pub epoch: u32,
@@ -373,10 +478,36 @@ pub struct SegHeader {
     pub crc: u32,
     /// Index = track id; length ≤ `MAX_TRACKS`.
     pub tracks: Vec<TrackPtrs>,
+    /// The log's total recorded duration at this segment's first record (§8).
+    pub rec_cum_ns: u64,
+    /// The log's retention policy when the segment was opened (pool volumes).
+    pub policy: Policy,
+}
+
+/// Offset and size of the superblock copy in a segment header (§3.1, R3.16).
+pub const SB_COPY_OFF: usize = 1024;
+pub const SB_COPY_LEN: usize = 1024;
+
+/// The superblock copy carried by an encoded segment header, if it holds a
+/// valid one: the superblock block's first `SB_COPY_LEN` bytes (the rest of
+/// that block is zero), checked exactly as SB0 is. Also returns the block,
+/// as it must be written back.
+pub fn sb_copy_of(header: &[u8]) -> Option<(Superblock, Box<Block>)> {
+    check_block(header, MAGIC_SEG).ok()?;
+    let mut b = new_block();
+    b[..SB_COPY_LEN].copy_from_slice(&header[SB_COPY_OFF..SB_COPY_OFF + SB_COPY_LEN]);
+    let sb = Superblock::decode(&b[..]).ok()?;
+    Some((sb, b))
 }
 
 impl SegHeader {
     pub fn encode(&self) -> Result<Box<Block>> {
+        self.encode_with(None)
+    }
+
+    /// Encode with a copy of the volume's superblock block (R3.16), so the
+    /// superblocks can be rebuilt from any segment.
+    pub fn encode_with(&self, sb: Option<&Block>) -> Result<Box<Block>> {
         if self.seg_seq == 0 {
             return Err(FormatError::Invalid("seg_seq"));
         }
@@ -399,8 +530,13 @@ impl SegHeader {
             r.last_kf = PtrRaw::from_opt(s.last_kf);
             r.last_rap = PtrRaw::from_opt(s.last_rap);
         }
+        raw.rec_cum_ns.set(self.rec_cum_ns);
+        raw.policy = self.policy.to_raw();
         let mut b = new_block();
         b[..size_of::<SegHeaderRaw>()].copy_from_slice(raw.as_bytes());
+        if let Some(sb) = sb {
+            b[SB_COPY_OFF..SB_COPY_OFF + SB_COPY_LEN].copy_from_slice(&sb[..SB_COPY_LEN]);
+        }
         seal(&mut b);
         Ok(b)
     }
@@ -432,6 +568,8 @@ impl SegHeader {
                 .iter()
                 .map(|s| TrackPtrs { last_kf: s.last_kf.to_opt(), last_rap: s.last_rap.to_opt() })
                 .collect(),
+            rec_cum_ns: raw.rec_cum_ns.get(),
+            policy: Policy::from_raw(&raw.policy)?,
         })
     }
 }

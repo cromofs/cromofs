@@ -19,7 +19,7 @@ fn setup(nsegs: u64) -> SimDev {
 }
 
 fn recorder(dev: &SimDev) -> Recorder<&SimDev> {
-    Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4 }).unwrap()
+    Recorder::open(Volume::open(dev).unwrap(), WriterConfig { chunk: 16 * 1024, dir_every: 4, max_lag_ns: 0 }).unwrap()
 }
 
 fn info(kind: TrackKind, width: u32) -> TrackInfo {

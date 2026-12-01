@@ -15,6 +15,8 @@ crates/
   cromo-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
 ```
 
+Pool volumes (SPEC §4) live in `cromo::pool`: `ZoneTable` (who owns each zone, read from one header per zone), `choose` (the allocator, a pure function) and `Pool` (what a `Recorder` keeps between allocations). Readers and the writer see a log's geometry only through `recover::LiveMap`: runs of consecutive positions and sequence numbers, one or two for a ring and one per zone in a pool, so the index, directories and refresh are the same code for both.
+
 ## BlockDev trait
 
 ```rust
@@ -48,8 +50,9 @@ Optional fault modes:
 
 Traceability: tests name the SPEC rules they check with a `// spec: R7.5, I2` comment above the test; `scripts/spec-coverage.py` (in CI) lists each rule's tests and the untested ones, and fails on a tag that names no rule.
 
-1. **Unit and round-trip tests** of every struct, plus fuzzing of the decoders (`cargo-fuzz`). Decoders must never panic on arbitrary bytes.
+1. **Rule-by-rule tests** (`crates/cromo/tests/spec.rs`): deterministic tests of single rules, several through a device that records every write and flush and replays the trace against the write discipline (I4, I5, R1.4, R6.3, R6.4). **Unit and round-trip tests** of every struct, plus fuzzing of the decoders (`cargo-fuzz`). Decoders must never panic on arbitrary bytes.
 2. **Property tests** (`proptest`): generate random workloads (tracks, frame sizes, ftypes, clock behavior, commit points), crash at random points with random persistence, mount, and check I1–I6. Also check I7 on clean runs.
+   **Pool volumes**: the crash suite runs the same workload on pooled zones (I8, I9), `crates/cromo/tests/pool.rs` holds the deterministic cases, and the allocator (`cromo::pool::choose`) has unit and property tests of its own.
 3. **Deterministic, seeded simulation**: long runs over many laps (small `S` and small logs), with crashes after every N writes.
 4. **Real device**: run the cli against an image file, then against the test card (`/dev/rdisk4` on macOS, `/dev/mmcblkN` on Linux).
 5. **Later**: a relay-controlled power-cut rig on Linux to validate the card's sudden-power-off claims.

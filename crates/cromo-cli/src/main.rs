@@ -38,9 +38,15 @@ enum Cmd {
         #[arg(long, default_value = "4K", value_parser = parse_size)]
         pad: u64,
         /// Log as NAME:WEIGHT; repeat for each log, in log-id order.
-        /// Default: sub:41 main:59.
+        /// Default: sub:39 main:58 audio:3. With --zone-size the weight is unused
+        /// (and may be left out).
         #[arg(long = "log", value_parser = parse_log)]
         logs: Vec<(String, u32)>,
+        /// Make a pool volume: the logs share zones of this size (e.g. 1G)
+        /// instead of owning fixed ranges, and recorders set how much each
+        /// keeps (`--retain`).
+        #[arg(long, value_parser = parse_size)]
+        zone_size: Option<u64>,
         /// Discard all log segments (FTL hint).
         #[arg(long)]
         discard: bool,
@@ -53,6 +59,23 @@ enum Cmd {
     },
     /// Show volume superblock and layout.
     Info { target: PathBuf },
+    /// Rebuild lost superblocks from the copies in segment headers.
+    ///
+    /// For a volume that no longer mounts because both superblocks are gone
+    /// (the start of the card was overwritten, or its first and last
+    /// segments failed). Shows what it found; writes only with --write.
+    RepairSb {
+        target: PathBuf,
+        /// Write the superblocks (default: only report).
+        #[arg(long)]
+        write: bool,
+        /// Which volume to restore when several are found (0 = newest).
+        #[arg(long, default_value_t = 0)]
+        pick: usize,
+        /// Write even if the volume still mounts, or several volumes were found.
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Record a synthetic video track (for testing the write path).
     Synth {
         target: PathBuf,
@@ -69,6 +92,11 @@ enum Cmd {
         /// GOP length in seconds (keyframe interval).
         #[arg(long, default_value_t = 4)]
         gop: u64,
+        /// Pool volumes: keep at least this much recorded footage of a log,
+        /// as LOG:DURATION (e.g. `0:30d`; units s, m, h, d). Other logs share
+        /// what is left. Repeat per log. Stays in force until changed.
+        #[arg(long, value_parser = parse_retain)]
+        retain: Vec<(u16, u64)>,
     },
     /// Record H.264/H.265 Annex B video (and optional AAC ADTS audio).
     ///
@@ -92,11 +120,12 @@ enum Cmd {
         /// AAC in ADTS framing.
         #[arg(long)]
         audio: Option<PathBuf>,
-        /// Log for audio (DESIGN §4: log 0, with the longest retention).
-        #[arg(long, default_value_t = 0)]
-        audio_log: u16,
-        #[arg(long, default_value_t = 1)]
-        audio_track: u8,
+        /// Log for audio (default: the volume's `audio` log, track 0; on a
+        /// volume without one, log 0 track 1).
+        #[arg(long, requires = "audio_track")]
+        audio_log: Option<u16>,
+        #[arg(long, requires = "audio_log")]
+        audio_track: Option<u8>,
         /// Wall-clock time of the first frame (RFC 3339 or Unix seconds).
         /// Default: so that the recording ends now.
         #[arg(long)]
@@ -154,7 +183,8 @@ enum Cmd {
     ///
     /// E.g. `ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | cromo record /dev/sdX`.
     /// Video tracks map to --video LOG:TRACK in input order (default: the
-    /// first to log 1, the second to log 0); AAC to --audio (default 0:1).
+    /// first to log 1, the second to log 0); AAC to --audio (default: the
+    /// `audio` log, track 0).
     /// Stops at end of input or on SIGINT/SIGTERM, committing what it has.
     /// SIGUSR1 (or SIGPWR on Linux) signals an imminent power failure: it
     /// commits what it has appended, writes nothing more and exits with an error.
@@ -184,6 +214,11 @@ enum Cmd {
         /// Check card wear (CMD56, native SD cards only) every N seconds; 0 turns it off.
         #[arg(long, default_value_t = 3600)]
         health_secs: u64,
+        /// Pool volumes: keep at least this much recorded footage of a log,
+        /// as LOG:DURATION (e.g. `0:30d`; units s, m, h, d). Other logs share
+        /// what is left. Repeat per log. Stays in force until changed.
+        #[arg(long, value_parser = parse_retain)]
+        retain: Vec<(u16, u64)>,
     },
     /// Inspect segments of a log (read-only).
     Dump {
@@ -208,11 +243,14 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     match Cli::parse_from(multicall_args(std::env::args_os())).cmd {
-        Cmd::Mkfs { target, size, seg_size, pad, logs, discard, force, dry_run } => {
-            cmd_mkfs(&target, size, seg_size, pad, logs, discard, force, dry_run)
+        Cmd::Mkfs { target, size, seg_size, pad, logs, zone_size, discard, force, dry_run } => {
+            cmd_mkfs(&target, size, seg_size, pad, logs, zone_size, discard, force, dry_run)
         }
         Cmd::Info { target } => cmd_info(&target),
-        Cmd::Synth { target, log, seconds, bitrate, fps, gop } => cmd_synth(&target, log, seconds, bitrate, fps, gop),
+        Cmd::RepairSb { target, write, pick, force } => cmd_repair_sb(&target, write, pick, force),
+        Cmd::Synth { target, log, seconds, bitrate, fps, gop, retain } => {
+            cmd_synth(&target, log, seconds, bitrate, fps, gop, &retain)
+        }
         Cmd::Dump { target, log, seg, limit } => cmd_dump(&target, log, seg, limit),
         Cmd::Ingest { target, video, codec, fps, log, track, audio, audio_log, audio_track, start, commit_ms } => {
             let start_ns =
@@ -225,8 +263,7 @@ fn main() -> Result<()> {
                 log,
                 track,
                 audio: audio.as_deref(),
-                audio_log,
-                audio_track,
+                audio_dest: audio_log.zip(audio_track),
                 start_ns,
                 commit_ms,
             })
@@ -257,20 +294,20 @@ fn main() -> Result<()> {
             stats_file,
             duration,
             health_secs,
-        } => {
-            let video = if video.is_empty() { vec![(1, 0), (0, 0)] } else { video };
-            record::record(record::RecordArgs {
-                target: &target,
-                input: input.as_deref(),
-                video,
-                audio: if no_audio { None } else { Some(audio.unwrap_or((0, 1))) },
-                commit_ms,
-                stats_secs,
-                stats_file,
-                duration_s: duration,
-                health_secs,
-            })
-        }
+            retain,
+        } => record::record(record::RecordArgs {
+            no_audio,
+            target: &target,
+            input: input.as_deref(),
+            video,
+            audio,
+            commit_ms,
+            stats_secs,
+            stats_file,
+            duration_s: duration,
+            health_secs,
+            retain,
+        }),
     }
 }
 
@@ -296,6 +333,7 @@ fn cmd_mkfs(
     seg_size: u64,
     pad: u64,
     logs: Vec<(String, u32)>,
+    zone_size: Option<u64>,
     discard: bool,
     force: bool,
     dry_run: bool,
@@ -306,6 +344,12 @@ fn cmd_mkfs(
     opt.discard = discard;
     if !logs.is_empty() {
         opt.logs = logs;
+    }
+    if let Some(z) = zone_size {
+        if z == 0 || z % seg_size != 0 {
+            bail!("--zone-size must be a multiple of the segment size");
+        }
+        opt.zone_segs = u32::try_from(z / seg_size).context("zone-size too large")?;
     }
 
     if dry_run {
@@ -346,6 +390,77 @@ fn cmd_info(target: &Path) -> Result<()> {
     let vol = Volume::open(dev)?;
     println!("Superblock: {:?}", vol.sb_source());
     print_sb(vol.superblock());
+    if vol.is_pool() {
+        // Who holds what, from one header per zone.
+        let t = cromo::ZoneTable::probe(&vol)?;
+        let zone = t.zone_segs as u64 * vol.superblock().seg_size as u64;
+        for l in &vol.superblock().logs {
+            let zs = t.zones_of(l.log_id);
+            let policy = match zs.last().map(|(_, z)| z.policy) {
+                Some(cromo::format::Policy::Guaranteed { retain_ns }) => {
+                    format!("guaranteed {}", fmt_dur(retain_ns))
+                }
+                Some(cromo::format::Policy::BestEffort { weight, min_zones }) => {
+                    format!("best effort (weight {weight}, at least {min_zones} zones)")
+                }
+                None => "never written".into(),
+            };
+            println!(
+                "  log {} '{}': {} zones (up to {}), {policy}",
+                l.log_id,
+                l.name,
+                zs.len(),
+                fmt_bytes(zs.len() as u64 * zone)
+            );
+        }
+        println!("  free zones  {}", t.zones.iter().filter(|z| z.is_none()).count());
+    }
+    Ok(())
+}
+
+fn cmd_repair_sb(target: &Path, write: bool, pick: usize, force: bool) -> Result<()> {
+    let dev = FileDev::open(target, write).with_context(|| format!("opening {}", target.display()))?;
+    let mounts = Volume::open(&dev).is_ok();
+    if mounts {
+        println!("{} still has a valid superblock.", target.display());
+    }
+    let found = cromo::find_superblocks(&dev);
+    if found.is_empty() {
+        bail!("no superblock copy found: the volume was never written, or this is not a CromoFS device");
+    }
+    for (i, c) in found.iter().enumerate() {
+        println!("[{i}] found in {} segment headers:", c.found);
+        print_sb(&c.sb);
+    }
+    if !write {
+        println!("Nothing written. Re-run with --write to restore [{pick}].");
+        return Ok(());
+    }
+    let c = found.get(pick).with_context(|| format!("no candidate {pick}"))?;
+    if (mounts || found.len() > 1) && !force {
+        bail!("refusing without --force: the volume still mounts, or more than one volume was found");
+    }
+    cromo::write_superblocks(&dev, c)?;
+    println!("Superblocks restored from candidate [{pick}].");
+    Ok(())
+}
+
+fn fmt_dur(ns: u64) -> String {
+    let s = ns as f64 / 1e9;
+    match s {
+        s if s >= 86_400.0 => format!("{:.1} d", s / 86_400.0),
+        s if s >= 3600.0 => format!("{:.1} h", s / 3600.0),
+        s if s >= 60.0 => format!("{:.1} min", s / 60.0),
+        s => format!("{s:.1} s"),
+    }
+}
+
+/// Apply `--retain LOG:DURATION` options to a recorder.
+pub(crate) fn apply_retain<D: BlockDev>(rec: &mut Recorder<D>, retain: &[(u16, u64)]) -> Result<()> {
+    for &(log, retain_ns) in retain {
+        rec.set_policy(log, cromo::format::Policy::Guaranteed { retain_ns })
+            .with_context(|| format!("--retain for log {log}"))?;
+    }
     Ok(())
 }
 
@@ -356,6 +471,15 @@ fn print_sb(sb: &Superblock) {
     println!("  segment     {} × {}", fmt_bytes(seg), sb.total_segs());
     println!("  pad unit    {}", fmt_bytes(sb.pad_unit as u64));
     println!("  created     {} ns since epoch", sb.created_ns);
+    if sb.is_pool() {
+        let zone = sb.zone_segs as u64 * seg;
+        println!("  pool        {} zones of {} ({} segments)", sb.nzones(), fmt_bytes(zone), sb.zone_segs);
+        println!("  logs (sharing the pool):");
+        for l in &sb.logs {
+            println!("    [{}] {}", l.log_id, l.name);
+        }
+        return;
+    }
     println!("  logs:");
     for l in &sb.logs {
         println!(
@@ -374,11 +498,18 @@ fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<(
     let dev = FileDev::open(target, false).with_context(|| format!("opening {}", target.display()))?;
     let vol = Volume::open(dev)?;
     let l = vol.log(log)?.clone();
+    let nsegs = vol.idx_space(log)?;
     match seg {
         None => {
             let (mut cur, mut none, mut err) = (0u32, 0u32, 0u32);
-            println!("log {} '{}': {} segments", l.log_id, l.name, l.nsegs);
-            for i in 0..l.nsegs {
+            println!(
+                "log {} '{}': {} segments{}",
+                l.log_id,
+                l.name,
+                nsegs,
+                if vol.is_pool() { " in the pool" } else { "" }
+            );
+            for i in 0..nsegs {
                 match vol.probe(log, i)? {
                     SegProbe::Cur(h) => {
                         cur += 1;
@@ -431,12 +562,21 @@ fn cmd_dump(target: &Path, log: u16, seg: Option<u32>, limit: usize) -> Result<(
     Ok(())
 }
 
-fn cmd_synth(target: &Path, log: u16, seconds: u64, bitrate: u64, fps: u64, gop: u64) -> Result<()> {
+fn cmd_synth(
+    target: &Path,
+    log: u16,
+    seconds: u64,
+    bitrate: u64,
+    fps: u64,
+    gop: u64,
+    retain: &[(u16, u64)],
+) -> Result<()> {
     if fps == 0 || gop == 0 {
         bail!("fps and gop must be > 0");
     }
     let dev = FileDev::open(target, true).with_context(|| format!("opening {}", target.display()))?;
     let mut rec = Recorder::open(Volume::open(dev)?, WriterConfig::default())?;
+    apply_retain(&mut rec, retain)?;
     let before = rec.position(log).context("no such log")?;
     rec.set_track(
         log,
@@ -543,8 +683,26 @@ fn parse_rate(s: &str) -> Result<u64, String> {
     Ok((n * mult as f64) as u64)
 }
 
+/// `LOG:DURATION`, e.g. `0:30d`, `1:12h`, `0:90` (seconds).
+fn parse_retain(s: &str) -> Result<(u16, u64), String> {
+    let (l, d) = s.split_once(':').ok_or("expected LOG:DURATION")?;
+    let d = d.trim();
+    let (num, unit) = match d.chars().last() {
+        Some('s') => (&d[..d.len() - 1], 1.0),
+        Some('m') => (&d[..d.len() - 1], 60.0),
+        Some('h') => (&d[..d.len() - 1], 3600.0),
+        Some('d') => (&d[..d.len() - 1], 86_400.0),
+        _ => (d, 1.0),
+    };
+    let n: f64 = num.parse().map_err(|_| format!("bad duration '{d}'"))?;
+    if !n.is_finite() || n <= 0.0 {
+        return Err(format!("bad duration '{d}'"));
+    }
+    Ok((l.parse().map_err(|_| "bad log")?, (n * unit * 1e9) as u64))
+}
+
 fn parse_log(s: &str) -> Result<(String, u32), String> {
-    let (name, w) = s.split_once(':').ok_or("expected NAME:WEIGHT")?;
+    let (name, w) = s.split_once(':').unwrap_or((s, "1"));
     let w: u32 = w.parse().map_err(|_| "bad weight")?;
     if name.is_empty() || name.len() > cromo::format::LOG_NAME_LEN {
         return Err("bad log name".into());

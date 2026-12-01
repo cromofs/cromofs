@@ -13,7 +13,47 @@ fn sample_sb() -> Superblock {
             LogDesc { log_id: 0, first_seg: 1, nsegs: 100, name: "sub".into() },
             LogDesc { log_id: 1, first_seg: 101, nsegs: 150, name: "main".into() },
         ],
+        zone_segs: 0,
     }
+}
+
+fn sample_pool_sb() -> Superblock {
+    let mut sb = sample_sb();
+    for l in &mut sb.logs {
+        (l.first_seg, l.nsegs) = (0, 0);
+    }
+    sb.zone_segs = 32; // 254 data segments: 7 zones of 32 and one of 30
+    sb
+}
+
+// spec: R2.11, R2.12
+
+#[test]
+fn pool_superblock_roundtrip_and_validation() {
+    let sb = sample_pool_sb();
+    assert_eq!((sb.data_segs(), sb.nzones()), (254, 8));
+    let b = sb.encode().unwrap();
+    assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), incompat::POOL);
+    assert_eq!(u32::from_le_bytes(b[576..580].try_into().unwrap()), 32);
+    assert_eq!(Superblock::decode(&b[..]).unwrap(), sb);
+
+    // A reader that doesn't know a feature bit must refuse the volume.
+    let mut c = b.clone();
+    c[12] |= 0x80;
+    seal(&mut c);
+    assert!(matches!(Superblock::decode(&c[..]), Err(FormatError::Incompat(_))));
+    // POOL and zone_segs go together.
+    let mut c = b.clone();
+    c[12] = 0;
+    seal(&mut c);
+    assert!(Superblock::decode(&c[..]).is_err());
+
+    let mut bad = sample_pool_sb();
+    bad.logs[0].nsegs = 10; // pool logs own no fixed range
+    assert!(bad.encode().is_err());
+    let mut bad = sample_pool_sb();
+    bad.zone_segs = 128; // 2 zones for 2 logs: each needs two
+    assert!(bad.encode().is_err());
 }
 
 // spec: R2.8
@@ -68,9 +108,25 @@ fn seg_header_roundtrip() {
         dir_every: 128,
         crc: 0,
         tracks: vec![TrackPtrs { last_kf: Some(p), last_rap: Some(p) }, TrackPtrs::default()],
+        rec_cum_ns: 0,
+        policy: Policy::default(),
     };
     let b = h.encode().unwrap();
-    assert_eq!(SegHeader::decode(&b[..]).unwrap(), SegHeader { crc: hdr_crc_of(&b[..]), ..h });
+    assert_eq!(SegHeader::decode(&b[..]).unwrap(), SegHeader { crc: hdr_crc_of(&b[..]), ..h.clone() });
+    // A header from before these fields existed (zeros) reads as the default policy.
+    let mut old = b.clone();
+    old[832..856].fill(0);
+    seal(&mut old);
+    assert_eq!(SegHeader::decode(&old[..]).unwrap().policy, Policy::default());
+
+    for policy in
+        [Policy::Guaranteed { retain_ns: 30 * 86_400_000_000_000 }, Policy::BestEffort { weight: 3, min_zones: 5 }]
+    {
+        let h = SegHeader { rec_cum_ns: 0x0102_0304_0506_0708, policy, ..h.clone() };
+        let b = h.encode().unwrap();
+        assert_eq!(u64::from_le_bytes(b[832..840].try_into().unwrap()), h.rec_cum_ns);
+        assert_eq!(SegHeader::decode(&b[..]).unwrap(), SegHeader { crc: hdr_crc_of(&b[..]), ..h });
+    }
 }
 
 fn sample_rec() -> RecordHeader {

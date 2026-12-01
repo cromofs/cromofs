@@ -19,8 +19,9 @@ use std::collections::HashMap;
 use cromo_format::{DirEntry, FType, RapEntry, SegHeader, TrackInfo, sflags};
 
 use crate::dev::BlockDev;
-use crate::reader::{FrameIter, LoadedSeg, LogFrame, Pos, SegCache, live_segments, load_cached, load_segment};
-use crate::recover::{VERIFY_WINDOW, find_head};
+use crate::pool::ZoneTable;
+use crate::reader::{FrameIter, LoadedSeg, LogFrame, Pos, SegCache, live_in, load_cached, load_segment};
+use crate::recover::{LiveMap, VERIFY_WINDOW, live_map, live_map_in};
 use crate::volume::{Result, SegProbe, Volume};
 
 /// `(epoch, first t_key, last t_key)` of a segment's records in one epoch.
@@ -90,17 +91,28 @@ impl LogIndex {
     /// describe. Where the writer left directories (§7.5), take headers and
     /// summaries from them instead of reading each segment's.
     pub fn build<D: BlockDev>(vol: &Volume<D>, log_id: u16) -> Result<Self> {
-        let head = find_head(vol, log_id)?;
-        match head {
-            Some(h) if h.hdr.dir_every > 0 => Self::build_from_dirs(vol, log_id, h.idx, &h.hdr),
-            _ => Self::build_by_probing(vol, log_id),
+        Self::build_in(vol, log_id, live_map(vol, log_id)?.as_ref())
+    }
+
+    fn build_in<D: BlockDev>(vol: &Volume<D>, log_id: u16, map: Option<&LiveMap>) -> Result<Self> {
+        match map {
+            Some(m) if m.head.hdr.dir_every > 0 => Self::build_from_dirs(vol, log_id, m),
+            Some(m) => Self::probe_all(vol, log_id, m),
+            None => Ok(LogIndex { log_id, ..Default::default() }),
         }
     }
 
     /// Build by reading every live segment's header and summary.
     pub fn build_by_probing<D: BlockDev>(vol: &Volume<D>, log_id: u16) -> Result<Self> {
+        match live_map(vol, log_id)? {
+            Some(m) => Self::probe_all(vol, log_id, &m),
+            None => Ok(LogIndex { log_id, ..Default::default() }),
+        }
+    }
+
+    fn probe_all<D: BlockDev>(vol: &Volume<D>, log_id: u16, map: &LiveMap) -> Result<Self> {
         let mut ix = LogIndex { log_id, ..Default::default() };
-        for (idx, hdr) in live_segments(vol, log_id)? {
+        for (idx, hdr) in live_in(vol, log_id, map)? {
             ix.push(vol, idx, &hdr);
         }
         Ok(ix)
@@ -113,30 +125,30 @@ impl LogIndex {
     /// directory, those written while directories were off or before a
     /// writer restart, the directory segments themselves, and the oldest few,
     /// which the writer may have begun overwriting when it crashed.
-    fn build_from_dirs<D: BlockDev>(vol: &Volume<D>, log_id: u16, head_idx: u32, head: &SegHeader) -> Result<Self> {
+    fn build_from_dirs<D: BlockDev>(vol: &Volume<D>, log_id: u16, map: &LiveMap) -> Result<Self> {
         let mut ix = LogIndex { log_id, ..Default::default() };
-        let n = vol.log(log_id)?.nsegs as u64;
+        let head = &map.head.hdr;
         let head_seq = head.seg_seq;
         let every = head.dir_every as u64;
-        let oldest = head_seq.saturating_sub(n - 1).max(1);
-        let idx_of = |seq: u64| ((head_idx as u64 + n - (head_seq - seq) % n) % n) as u32;
+        let oldest = map.oldest();
         let trust_from = oldest + DIR_UNTRUSTED_OLDEST;
         let mut listed: HashMap<u64, DirEntry> = HashMap::new();
         let mut hdrs: HashMap<u64, SegHeader> = HashMap::new();
         let mut s = oldest.div_ceil(every) * every;
         while s <= head_seq {
-            if let Some((h, entries)) = vol.read_dir(log_id, idx_of(s), s, every as usize)? {
-                for e in entries.into_iter().flatten() {
-                    if e.seg_seq >= trust_from && e.seg_seq < s && idx_of(e.seg_seq) == e.seg_idx {
-                        listed.insert(e.seg_seq, e);
+            if let Some(idx) = map.idx_of(s) {
+                if let Some((h, entries)) = vol.read_dir(log_id, idx, s, every as usize)? {
+                    for e in entries.into_iter().flatten() {
+                        if e.seg_seq >= trust_from && e.seg_seq < s && map.idx_of(e.seg_seq) == Some(e.seg_idx) {
+                            listed.insert(e.seg_seq, e);
+                        }
                     }
+                    hdrs.insert(s, h);
                 }
-                hdrs.insert(s, h);
             }
             s += every;
         }
-        for seq in oldest..=head_seq {
-            let idx = idx_of(seq);
+        for (seq, idx) in map.iter() {
             if let Some(e) = listed.get(&seq) {
                 let summary = Some(SumFacts {
                     t_last: e.t_last,
@@ -205,23 +217,28 @@ impl LogIndex {
     /// a fresh [`build`](Self::build). Returns the `(idx, seq)` of entries
     /// dropped or re-indexed (callers evict them from caches).
     pub fn refresh<D: BlockDev>(&mut self, vol: &Volume<D>) -> Result<Vec<(u32, u64)>> {
-        let n = vol.log(self.log_id)?.nsegs;
+        self.refresh_in(vol, None)
+    }
+
+    /// [`refresh`](Self::refresh) with a zone table already probed (pool volumes).
+    pub fn refresh_in<D: BlockDev>(&mut self, vol: &Volume<D>, table: Option<&ZoneTable>) -> Result<Vec<(u32, u64)>> {
         let all = |ix: &Self| ix.entries.iter().map(|e| (e.idx, e.seq)).collect::<Vec<_>>();
-        let head = find_head(vol, self.log_id)?;
+        let map = live_map_in(vol, self.log_id, table)?;
         let fresh = |ix: &mut Self| -> Result<Vec<(u32, u64)>> {
             let old = all(ix);
-            *ix = Self::build(vol, ix.log_id)?;
+            *ix = Self::build_in(vol, ix.log_id, map.as_ref())?;
             Ok(old)
         };
-        let Some(head) = head else { return fresh(self) };
-        let head_seq = head.hdr.seg_seq;
-        let oldest = head_seq.saturating_sub(n as u64 - 1);
-        if self.entries.last().is_none_or(|e| e.seq > head_seq || e.seq < oldest) {
+        let Some(map) = map.as_ref() else { return fresh(self) };
+        let head_seq = map.head.hdr.seg_seq;
+        let live = |e: &SegEntry| e.seq <= head_seq && map.idx_of(e.seq) == Some(e.idx);
+        // Reclaimed entries are the oldest ones (the ring tail, or the log's
+        // oldest zones). Anything else: start over.
+        let k = self.entries.partition_point(|e| !live(e));
+        if k == self.entries.len() || !self.entries[k..].iter().all(live) {
             return fresh(self);
         }
         let mut changed = Vec::new();
-        // Ring tail: entries reclaimed since the last refresh.
-        let k = self.entries.partition_point(|e| e.seq < oldest);
         changed.extend(self.entries.drain(..k).map(|e| (e.idx, e.seq)));
         self.ranges.drain(..k);
         // The new first entry starts a span: it must be scanned (exact t_first).
@@ -252,14 +269,10 @@ impl LogIndex {
             return Ok(changed);
         };
         self.rebuild_spans();
-        // New segments, in ring order up to the head (as `live_segments`).
-        let mut last_seq = last.seq;
-        let mut j = last.idx;
-        while j != head.idx {
-            j = (j + 1) % n;
+        // New segments, up to the head (as `live_segments`).
+        for (seq, j) in map.after(last.seq) {
             if let SegProbe::Cur(h) = vol.probe(self.log_id, j)? {
-                if h.seg_seq > last_seq && h.seg_seq <= head_seq {
-                    last_seq = h.seg_seq;
+                if h.seg_seq == seq {
                     self.push(vol, j, &h);
                 }
             }
@@ -432,9 +445,15 @@ impl<'a, D: BlockDev> LogReader<'a, D> {
     /// Catch up with the writer (incrementally, see [`LogIndex::refresh`]).
     /// Returns whether the index changed.
     pub fn refresh(&mut self) -> Result<bool> {
+        self.refresh_in(None)
+    }
+
+    /// [`refresh`](Self::refresh) with a zone table already probed (pool
+    /// volumes), so several logs can share one probe.
+    pub fn refresh_in(&mut self, table: Option<&ZoneTable>) -> Result<bool> {
         let before =
             (self.index.entries.first().copied(), self.index.entries.last().copied(), self.index.entries.len());
-        let changed = self.index.refresh(self.vol)?;
+        let changed = self.index.refresh_in(self.vol, table)?;
         if let Some(c) = &self.cache {
             for &(idx, seq) in &changed {
                 c.evict(self.index.log_id, idx, seq);

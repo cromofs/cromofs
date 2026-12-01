@@ -176,13 +176,20 @@ fn sysfs_device(dev: &Path) -> Result<PathBuf> {
     if sys.join("manfid").exists() { Ok(sys) } else { Err(Error::NotMmc(dev.into())) }
 }
 
+/// CMD56 arguments are vendor-specific: only Micron cards are queried,
+/// unless `force` is set.
+pub fn check_vendor(id: &CardId, force: bool) -> Result<()> {
+    if id.mid != MICRON_MID && !force {
+        return Err(Error::NotMicron { mid: id.mid, name: id.name.clone() });
+    }
+    Ok(())
+}
+
 /// Reads the card's HEALTH STATUS. Checks the card is Micron's first unless
 /// `force` is set.
 pub fn query(dev: &Path, force: bool) -> Result<(CardId, Health)> {
     let id = card_id(dev)?;
-    if id.mid != MICRON_MID && !force {
-        return Err(Error::NotMicron { mid: id.mid, name: id.name });
-    }
+    check_vendor(&id, force)?;
     let block = cmd56_read(dev, CMD56_HEALTH_ARG)?;
     Ok((id, parse(&block)?))
 }
@@ -279,6 +286,23 @@ mod tests {
         assert_eq!(parse(&block(94, 3)).unwrap().level(), Level::Warn);
         assert_eq!(parse(&block(95, 3)).unwrap().level(), Level::Critical);
         assert_eq!(parse(&block(10, 100)).unwrap().level(), Level::ReadOnly);
+    }
+
+    // spec: R10.3
+
+    #[test]
+    fn only_micron_cards_are_queried_unless_forced() {
+        let card = |mid| CardId {
+            mid,
+            oem: "AP".into(),
+            name: "MB6BC".into(),
+            cid: String::new(),
+            date: String::new(),
+            preferred_erase_size: None,
+        };
+        assert!(check_vendor(&card(0x09), false).is_ok());
+        assert!(matches!(check_vendor(&card(0x03), false), Err(Error::NotMicron { mid: 0x03, .. })));
+        assert!(check_vendor(&card(0x03), true).is_ok());
     }
 
     // spec: R10.1

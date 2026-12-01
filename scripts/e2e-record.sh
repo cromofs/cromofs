@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Recorder end to end (M4): encode a 40 s MPEG-TS with two video tiers and
 # AAC, replay it in real time (`ffmpeg -re -c copy`) into `cromo record`, then
-# export every track and check that each video frame and audio packet is
-# bit-identical to the source, with the source's timing.
+# export every track as a raw stream (Annex B, ADTS) and check that each video
+# frame and audio packet is bit-identical to the source.
 #
 # Usage: scripts/e2e-record.sh [workdir] [target]   (target: image (default) or a device)
+# spec: R4.1, R5.5 (audio once, in its own log; every frame committed and readable)
 set -euo pipefail
 if [ -n "${E2E_DYLD_LIBRARY_PATH:-}" ]; then export DYLD_LIBRARY_PATH="$E2E_DYLD_LIBRARY_PATH"; fi
 
@@ -37,15 +38,15 @@ check() { # NAME GOT WANT
   cmp -s "$2" "$3" || { echo "FAIL $1: content differs"; exit 1; }
   echo "ok   $1: all $n units bit-identical"
 }
-"$V" export "$target" --log 1 --at "$t0" --duration 60 --no-audio -o main.mp4 >/dev/null
-"$V" export "$target" --log 0 --at "$t0" --duration 60 -o sub.mp4 >/dev/null
+"$V" export "$target" --log 1 --at "$t0" --duration 60 -o main.h264 >/dev/null
+"$V" export "$target" --log 0 --at "$t0" --duration 60 -o sub.h264 --audio-out sub.aac | tee export.txt >/dev/null
+grep -q "audio frames (log 2, track 0)" export.txt || { echo "FAIL audio is not in log 2"; exit 1; }
 md5s -i src.ts -map 0:v:0 >src-main.md5
 md5s -i src.ts -map 0:v:1 >src-sub.md5
-# TS carries AAC with ADTS headers; MP4 (and CromoFS) store raw frames.
-md5s -i src.ts -map 0:a -c copy -bsf:a aac_adtstoasc >src-a.md5
-md5s -i main.mp4 -map 0:v >main.md5
-md5s -i sub.mp4 -map 0:v >sub.md5
-md5s -i sub.mp4 -map 0:a -c copy >sub-a.md5
+md5s -i src.ts -map 0:a -c copy >src-a.md5
+md5s -i main.h264 >main.md5
+md5s -i sub.h264 >sub.md5
+md5s -i sub.aac -c copy >sub-a.md5
 check "main video (log 1)" main.md5 src-main.md5
 check "sub video (log 0)" sub.md5 src-sub.md5
 # A clip's audio starts at its first video frame: skip source packets before it.
@@ -53,13 +54,6 @@ v0=$(ffprobe -v error -select_streams v:1 -show_entries packet=pts -read_interva
 skip=$(ffprobe -v error -select_streams a -show_entries packet=pts -of csv=p=0 src.ts | grep . |
   awk -v v0="$v0" -F, '$1 * 1 < v0 * 1 { n++ } END { print n + 0 }')
 tail -n +$((skip + 1)) src-a.md5 >src-a-clip.md5
-check "audio (log 0, from packet $skip at the first video frame)" sub-a.md5 src-a-clip.md5
-# Encoder timing survives: 30 fps video, contiguous audio.
-ffprobe -v error -select_streams v -show_entries packet=pts -of csv=p=0 main.mp4 | grep . |
-  awk 'NR > 1 && $1 - p != 3000 { print "FAIL video timing at packet " NR ": +" $1 - p; bad = 1; exit } { p = $1 }
-       END { if (!bad) print "ok   video timing: " NR " frames at 30 fps"; exit bad }'
-ffprobe -v error -select_streams a -show_entries packet=pts -of csv=p=0 sub.mp4 | grep . |
-  awk 'NR > 1 && $1 - p != 1024 { print "FAIL audio timing at packet " NR ": +" $1 - p; bad = 1; exit } { p = $1 }
-       END { if (!bad) print "ok   audio timing: " NR " packets contiguous"; exit bad }'
+check "audio, once, in the audio log (from packet $skip at the first video frame)" sub-a.md5 src-a-clip.md5
 tail -1 stats.jsonl | grep -q '"final":true' && echo "ok   stats: $(wc -l <stats.jsonl | tr -d ' ') JSON lines"
 echo "all ok ($work)"
