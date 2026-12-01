@@ -19,14 +19,18 @@ Not yet decided or measured. Questions specific to a proposal are in that propos
   - Not exercised on the card or in the soak test yet; `scripts/soak.sh` uses a fixed volume.
   - `mkfs` and the recorder do not yet report a guaranteed log's projected footprint or the best-effort logs' projected retention from measured rates.
   - `cromo ingest` has no `--retain`; `cromo record` and `cromo synth` do.
+- **`cromod`** (SPEC §11):
+  - Built and tested on macOS, where the socket is the stream fallback. The `SOCK_SEQPACKET` path, `SO_PEERCRED`, memfd payloads and the `O_EXCL` open are Linux-only code that has compiled nowhere yet: build and run `cargo test -p cromod` and `scripts/e2e-cromod.sh` on a Linux target.
+  - The udev rule and the `cromod@.service` unit are not written.
+  - `scripts/soak.sh` still drives `cromo record`; a soak through the daemon has not run.
+  - `DURABLE` reports only after a `SYNC`; there is no per-log durable mark pushed to publishers after ordinary commits.
+  - A publisher that sends faster than the card writes is blocked without limit; whether an encoder would rather drop to a lower tier is its decision, and it has no signal for it besides the blocking.
 
 ## Gaps between the original design and the code
 
 Found when the spec was rewritten as rules; the design described these, the code does not have them:
 
-- **Power-fail hook, remaining**: `Recorder::power_fail` exists (SPEC R6.7), but its commit has no deadline (a blocking write or flush cannot be cut short), and the hold-up time it needs on a target board is unmeasured (one write of under a chunk per log plus one flush). `cromo record` drops its reorder buffer (up to 1.5 s) on the signal; `cromod` should not hold frames back.
-- **`durable_upto` and waiters**: a per-log `(seg_seq, rec_idx)` durable mark with wake-ups after each commit, for publishers that need to know what is durable (`cromod`'s `SYNC`, [proposal 004](proposals/004-cromod.md), needs it).
-- **A writer thread with a bounded frame channel** between publishers and the recorder. Today the `Recorder` is single-threaded and its caller owns it; `cromod` would add the channel.
+- **Power-fail hook, remaining**: `Recorder::power_fail` exists (SPEC R6.7), but its commit has no deadline (a blocking write or flush cannot be cut short), and the hold-up time it needs on a target board is unmeasured (one write of under a chunk per log plus one flush). `cromo record` drops its reorder buffer (up to 1.5 s) on the signal; `cromod` appends what it holds first (R11.13).
 - **A `segment_abandoned` event**: abandonments are counted (`abandoned_segments`), not emitted as events.
 - **Health metrics (SPEC R10.6)**: the recorder's stats carry flush latency, host WAF, pad bytes, abandoned segments and dropped bytes. Not built: write latency per chunk (only the total write time), counts of CRC failures in scans and reads, counts of `ERR` probes, and a projected end of life.
 - **Recorder timing is not checked end to end**: `scripts/e2e-record.sh` exports raw streams, which carry no timestamps, so it no longer checks pts spacing as it did through MP4. Only the 33-bit pts unwrap has a unit test (`cromo-media::ts`); a check needs a frame listing with timestamps from the CLI. `cromo health` (R10.4) has no test: it needs a card in a native slot.

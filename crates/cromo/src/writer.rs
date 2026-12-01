@@ -234,6 +234,8 @@ pub(crate) struct LogWriter {
     ptrs: Vec<TrackPtrs>,
     clock: Clock,
     consecutive_abandons: u32,
+    /// Flag the next frame `CLOCK_DISCONT` (`Recorder::mark_discont`).
+    force_discont: bool,
     /// Summaries of closed segments, held until the segment's data area has
     /// been flushed: (segment index, device offset, block, directory entry).
     /// See `close_seg`.
@@ -308,6 +310,7 @@ impl LogWriter {
             ptrs: Vec::new(),
             clock: Clock::new(),
             consecutive_abandons: 0,
+            force_discont: false,
             held_summaries: Vec::new(),
             dir_every: dir_every_for(cfg.dir_every, sb.seg_size),
             dir_hist: VecDeque::new(),
@@ -799,7 +802,13 @@ impl LogWriter {
         if self.seg_full() {
             self.close_seg(dev)?;
         }
-        let (t_key, discont) = self.clock.tick(f.wall_ns);
+        let prev_cum = self.clock.rec_cum;
+        let (t_key, mut discont) = self.clock.tick(f.wall_ns);
+        if std::mem::take(&mut self.force_discont) {
+            // A discontinuity the publisher declared: no recorded time across it.
+            discont = true;
+            self.clock.rec_cum = prev_cum;
+        }
         if let Some(p) = pool.as_deref_mut() {
             p.now[self.log_id as usize] = self.clock.rec_cum;
         }
@@ -1099,6 +1108,14 @@ impl<D: BlockDev> Recorder<D> {
         let l = logs.get_mut(log as usize).ok_or_else(|| Error::InvalidArgument(format!("no log {log}")))?;
         let r = l.set_track(vol.dev(), track_id, info);
         self.check(r)
+    }
+
+    /// Declare a clock discontinuity before the log's next frame (§8): it is
+    /// flagged `CLOCK_DISCONT` and the step to it adds no recorded duration.
+    pub fn mark_discont(&mut self, log: u16) {
+        if let Some(l) = self.logs.get_mut(log as usize) {
+            l.force_discont = true;
+        }
     }
 
     /// Append a frame. Returns where its first fragment went; it is durable

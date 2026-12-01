@@ -74,14 +74,27 @@ const DIRECT_ALIGN: usize = 4096;
 
 impl FileDev {
     pub fn open(path: impl AsRef<Path>, writable: bool) -> io::Result<Self> {
+        Self::open_with(path, writable, false)
+    }
+
+    /// Open for writing and, on a Linux block device, claim it exclusively
+    /// (`O_EXCL`): the open fails with "busy" while it is mounted or another
+    /// exclusive opener (a second recorder, `mkfs` tools) holds it, and
+    /// theirs fail while this one does.
+    pub fn open_exclusive(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with(path, true, true)
+    }
+
+    fn open_with(path: impl AsRef<Path>, writable: bool, exclusive: bool) -> io::Result<Self> {
         let path = path.as_ref();
         let mut opts = OpenOptions::new();
         opts.read(true).write(writable);
         let direct = cfg!(target_os = "linux") && path_is_block_device(path);
+        let _ = exclusive;
         #[cfg(target_os = "linux")]
         if direct {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_DIRECT);
+            opts.custom_flags(libc::O_DIRECT | if exclusive { libc::O_EXCL } else { 0 });
         }
         let file = opts.open(path)?;
         let is_device = is_device(&file)?;

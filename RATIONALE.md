@@ -111,3 +111,15 @@ Measured on the test card through the macOS reader, a full build probes 59,611 h
 - **Vendor check.** CMD56 arguments are vendor-specific, so the query goes only to Micron cards unless forced; other vendors can be added.
 
 - **On the test card** (native slot): 0% QLC and 0% SLC after the 24 h soak (about 1 full-card write of 960).
+
+## 11. Recorder daemon
+
+- **Why a daemon and a socket, not a library in the encoder.** One process must own the card: the write discipline (I4, I5) and the single head per log cannot be shared by processes that each link the library. A socket also lets a publisher be written in any language and crash without taking the recording with it.
+- **Why one message per frame, no TS.** The format stores frames; a container in between would have to be parsed and its timestamps unwrapped (the test recorder does this for MPEG-TS), and every publisher already has frames.
+- **Why `SOCK_SEQPACKET`, and why the header still carries a length.** The kernel keeps message boundaries, so a publisher that dies mid-`send` cannot leave half a message that the next bytes would be read against. macOS has no `SOCK_SEQPACKET` for Unix sockets; the length lets the same bytes run over a stream socket there, where a message cut by a closing connection is dropped.
+- **Why large frames travel in a file descriptor.** A 4K keyframe is megabytes; a `SOCK_SEQPACKET` message is limited by the socket buffer (about 200 KiB by default on Linux). The daemon reads the descriptor with `pread`, never maps it, so a publisher that truncates it causes an error, not a fault.
+- **Why access is per track, by peer credentials.** The kernel reports the peer's uid and gid; nothing in a message is trusted. A CV process that may write metadata must not be able to replace the video.
+- **Why the daemon never formats and checks `vol_uuid`.** A swapped or foreign card in the slot must not be overwritten by a service that starts at boot.
+- **Why backpressure instead of dropping.** A dropped frame breaks every later frame of its GOP, and only the encoder can choose what to give up (skip a frame, lower a tier). Blocking tells it, and costs the daemon nothing.
+- **Why merge by "every open track has a frame waiting".** The fixed 1.5 s hold of the test recorder delays every frame by 1.5 s and loses that much on a power cut. A track's frames arrive in order, so once every open track of a log has one waiting, the oldest of them cannot be overtaken. The timeout remains for a track that is open and silent.
+- **Why replies are sent without waiting.** One writer thread serves every publisher; a publisher that stops reading must not be able to stall it. Replies are small and rare, so a full socket buffer means a broken peer.

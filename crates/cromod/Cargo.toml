@@ -1,0 +1,25 @@
+[package]
+name = "cromod"
+description = "CromoFS recorder daemon: owns one volume; publishers send it frames over a Unix socket."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cromo.workspace = true
+cromo-format.workspace = true
+nix.workspace = true
+serde.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cromo = { workspace = true, features = ["sim"] }
+rand.workspace = true
+
+[[bin]]
+name = "cromod"
+path = "src/main.rs"

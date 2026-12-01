@@ -15,6 +15,7 @@ cromo.workspace = true
 cromo-format.workspace = true
 cromo-media.workspace = true
 cromo-health.workspace = true
+cromod.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 libc.workspace = true

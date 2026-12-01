@@ -179,6 +179,23 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Send a live MPEG-TS feed (stdin or --input) to a running `cromod`.
+    ///
+    /// Video streams map to --video NAME in input order, AAC to --audio
+    /// NAME; the names are the daemon's track names.
+    Publish {
+        /// The daemon's socket, e.g. /run/cromo/cromo0.sock.
+        socket: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long = "video")]
+        video: Vec<String>,
+        #[arg(long)]
+        audio: Option<String>,
+        /// Stop after this many seconds (0: until end of input or a signal).
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
     /// Record a live MPEG-TS feed (stdin or --input): the minimal recorder daemon.
     ///
     /// E.g. `ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | cromo record /dev/sdX`.
@@ -283,6 +300,13 @@ fn main() -> Result<()> {
         }
         Cmd::Ls { target } => media::ls(&target),
         Cmd::Health { device, json, dump, force } => cmd_health(&device, json, dump, force),
+        Cmd::Publish { socket, input, video, audio, duration } => record::publish(record::PublishArgs {
+            socket: &socket,
+            input: input.as_deref(),
+            video,
+            audio,
+            duration_s: duration,
+        }),
         Cmd::Record {
             target,
             input,

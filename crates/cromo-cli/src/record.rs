@@ -221,8 +221,28 @@ struct Counters {
     bad_audio: u64,
 }
 
-struct Rec<D: BlockDev> {
-    rec: Recorder<D>,
+/// Where the frames go: a volume this process owns, or a daemon.
+trait Sink {
+    fn set_track(&mut self, log: u16, track: u8, info: TrackInfo) -> Result<()>;
+    fn append(&mut self, log: u16, f: &Frame) -> Result<()>;
+    fn commit(&mut self) -> Result<()>;
+}
+
+impl<D: BlockDev> Sink for Recorder<D> {
+    fn set_track(&mut self, log: u16, track: u8, info: TrackInfo) -> Result<()> {
+        Ok(Recorder::set_track(self, log, track, info)?)
+    }
+    fn append(&mut self, log: u16, f: &Frame) -> Result<()> {
+        Recorder::append(self, log, f)?;
+        Ok(())
+    }
+    fn commit(&mut self) -> Result<()> {
+        Ok(Recorder::commit(self)?)
+    }
+}
+
+struct Rec<S: Sink> {
+    rec: S,
     clock: WallClock,
     heap: BinaryHeap<Reverse<Held>>,
     seq: u64,
@@ -237,7 +257,24 @@ struct Rec<D: BlockDev> {
     want_commit: bool,
 }
 
-impl<D: BlockDev> Rec<D> {
+impl<S: Sink> Rec<S> {
+    fn new(rec: S, nlogs: usize, audio: Option<(u16, u8)>, commit_ms: u64) -> Self {
+        Rec {
+            rec,
+            clock: WallClock { anchor: None, resyncs: 0 },
+            heap: BinaryHeap::new(),
+            seq: 0,
+            newest: i64::MIN,
+            last_wall: vec![i64::MIN; nlogs],
+            video: Vec::new(),
+            audio: audio.map(|(log, track)| AudioState { log, track, cfg: None, next: None, frames: 0 }),
+            cnt: Counters::default(),
+            commit_ns: commit_ms as i64 * 1_000_000,
+            last_commit: i64::MIN,
+            want_commit: false,
+        }
+    }
+
     fn hold(&mut self, h: Held) {
         self.newest = self.newest.max(h.wall);
         self.heap.push(Reverse(h));
@@ -474,20 +511,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
         .transpose()
         .context("opening --stats-file")?;
 
-    let mut r = Rec {
-        rec,
-        clock: WallClock { anchor: None, resyncs: 0 },
-        heap: BinaryHeap::new(),
-        seq: 0,
-        newest: i64::MIN,
-        last_wall: vec![i64::MIN; nlogs],
-        video: Vec::new(),
-        audio: a.audio.map(|(log, track)| AudioState { log, track, cfg: None, next: None, frames: 0 }),
-        cnt: Counters::default(),
-        commit_ns: a.commit_ms as i64 * 1_000_000,
-        last_commit: i64::MIN,
-        want_commit: false,
-    };
+    let mut r = Rec::new(rec, nlogs, a.audio, a.commit_ms);
     let mut demux = Demuxer::new();
     let started = Instant::now();
     let t0 = now_ns();
@@ -531,7 +555,7 @@ pub fn record(a: RecordArgs) -> Result<()> {
             let pes = demux.push(&c);
             if demux.streams().len() != known_tracks {
                 known_tracks = demux.streams().len();
-                setup_tracks(&mut r, &demux, &a)?;
+                setup_tracks(&mut r, &demux, &a.video)?;
             }
             for p in pes {
                 r.pes(p, arrival)?;
@@ -630,7 +654,12 @@ impl HealthPoll {
     }
 }
 
-fn report<D: BlockDev, W: Write>(r: &Rec<TimedDev<D>>, rp: &Report, last_bytes: &mut u64, out: &mut Option<W>) {
+fn report<D: BlockDev, W: Write>(
+    r: &Rec<Recorder<TimedDev<D>>>,
+    rp: &Report,
+    last_bytes: &mut u64,
+    out: &mut Option<W>,
+) {
     let mut st = r.rec.volume().dev().st.lock().unwrap();
     let ws = r.rec.total_stats();
     let elapsed = rp.started.elapsed().as_secs_f64();
@@ -689,12 +718,134 @@ fn report<D: BlockDev, W: Write>(r: &Rec<TimedDev<D>>, rp: &Report, last_bytes: 
     *last_bytes = st.write_bytes;
 }
 
-fn setup_tracks<D: BlockDev>(r: &mut Rec<D>, d: &Demuxer, a: &RecordArgs) -> Result<()> {
+// ---------------------------------------------------------------------------
+// Publishing to a daemon
+// ---------------------------------------------------------------------------
+
+pub struct PublishArgs<'a> {
+    pub socket: &'a Path,
+    pub input: Option<&'a Path>,
+    /// Daemon track name per video ES, in PMT order.
+    pub video: Vec<String>,
+    pub audio: Option<String>,
+    pub duration_s: u64,
+}
+
+/// A daemon as the sink. Slot `i` (used as the "log" number) is the i-th
+/// name; a track is published when its description is first known.
+struct Remote {
+    client: cromod::Client,
+    slots: Vec<(String, Option<u32>)>,
+    sent: u64,
+}
+
+impl Sink for Remote {
+    fn set_track(&mut self, log: u16, _track: u8, info: TrackInfo) -> Result<()> {
+        let (name, handle) = &mut self.slots[log as usize];
+        match handle {
+            Some(h) => self.client.info(*h, &info)?,
+            None => {
+                *handle = Some(self.client.publish(name, &info).with_context(|| format!("publishing track {name}"))?);
+                eprintln!("  publishing {name}");
+            }
+        }
+        Ok(())
+    }
+    fn append(&mut self, log: u16, f: &Frame) -> Result<()> {
+        let Some(handle) = self.slots[log as usize].1 else { return Ok(()) };
+        let o = cromod::client::Object {
+            ftype: f.ftype,
+            pts: f.pts,
+            dts: f.dts,
+            wall_ns: f.wall_ns,
+            discont: false,
+            data: f.data,
+        };
+        self.client.object(handle, &o)?;
+        self.sent += 1;
+        Ok(())
+    }
+    fn commit(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// `cromo publish`: demux a TS feed and send its frames to `cromod`.
+pub fn publish(a: PublishArgs) -> Result<()> {
+    install_signals();
+    let client = cromod::Client::connect(a.socket).with_context(|| format!("connecting to {}", a.socket.display()))?;
+    let names: Vec<String> = a.video.iter().chain(a.audio.iter()).cloned().collect();
+    let video: Vec<(u16, u8)> = (0..a.video.len() as u16).map(|i| (i, 0)).collect();
+    let audio = a.audio.as_ref().map(|_| (a.video.len() as u16, 0));
+    let remote = Remote { client, slots: names.into_iter().map(|n| (n, None)).collect(), sent: 0 };
+    let mut r = Rec::new(remote, a.video.len() + 1, audio, 1000);
+    let mut input: Box<dyn Read> = match a.input {
+        Some(p) => Box::new(std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?),
+        None => Box::new(std::io::stdin()),
+    };
+    let mut demux = Demuxer::new();
+    let started = Instant::now();
+    let mut buf = vec![0u8; 188 * 348];
+    let mut known_tracks = 0;
+    loop {
+        if STOP.load(Ordering::SeqCst) || (a.duration_s > 0 && started.elapsed().as_secs() >= a.duration_s) {
+            break;
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let arrival = now_ns();
+        let pes = demux.push(&buf[..n]);
+        if demux.streams().len() != known_tracks {
+            known_tracks = demux.streams().len();
+            setup_tracks(&mut r, &demux, &video)?;
+        }
+        for p in pes {
+            r.pes(p, arrival)?;
+        }
+        r.release(false)?;
+    }
+    let arrival = now_ns();
+    for p in demux.finish() {
+        r.pes(p, arrival)?;
+    }
+    r.release(true)?;
+    // Wait until the daemon has made the frames durable.
+    // (Frames of a log shared with a silent track wait out the daemon's
+    // reorder window first.)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let durable = loop {
+        let d = r.rec.client.sync()?;
+        if d.iter().map(|d| d.objects).sum::<u64>() >= r.rec.sent || Instant::now() >= deadline {
+            break d;
+        }
+    };
+    for d in &durable {
+        let name = r.rec.slots.iter().find(|s| s.1 == Some(d.handle)).map_or("?", |s| s.0.as_str());
+        eprintln!("  {name}: {} frames durable", d.objects);
+    }
+    for e in &r.rec.client.errors {
+        eprintln!("  daemon error on handle {}: {:?}: {}", e.handle, e.code, e.text);
+    }
+    if !r.rec.client.errors.is_empty() {
+        bail!("the daemon reported errors");
+    }
+    let stored: u64 = durable.iter().map(|d| d.objects).sum();
+    if stored != r.rec.sent {
+        bail!("sent {} frames, the daemon stored {stored}", r.rec.sent);
+    }
+    Ok(())
+}
+
+fn setup_tracks<S: Sink>(r: &mut Rec<S>, d: &Demuxer, video: &[(u16, u8)]) -> Result<()> {
     let videos: Vec<_> = d.streams().iter().filter(|s| s.kind.is_video()).collect();
     r.video = videos
         .iter()
         .map(|es| {
-            let (log, track) = *a.video.get(es.index)?;
+            let (log, track) = *video.get(es.index)?;
             let codec = if es.kind == EsKind::H265 { Codec::H265 } else { Codec::H264 };
             Some(VideoState {
                 codec,
@@ -751,7 +902,7 @@ mod tests {
         }
     }
 
-    fn rec() -> Rec<TimedDev<MemDev>> {
+    fn rec() -> Rec<Recorder<TimedDev<MemDev>>> {
         let dev = MemDev(Mutex::new(vec![0; 16 << 20]));
         mkfs(&dev, &MkfsOptions { seg_size: 1 << 20, ..MkfsOptions::new([1; 16], 0) }).unwrap();
         let dev = TimedDev { dev, st: Mutex::new(IoStats::default()) };
@@ -773,7 +924,7 @@ mod tests {
 
     /// Feed 6 s of 30 fps video (a keyframe every 2.5 s) into log 1, one
     /// frame at a time; returns the frames after which a commit happened.
-    fn feed(r: &mut Rec<TimedDev<MemDev>>) -> Vec<(usize, bool)> {
+    fn feed(r: &mut Rec<Recorder<TimedDev<MemDev>>>) -> Vec<(usize, bool)> {
         let mut commits = Vec::new();
         for i in 0..180usize {
             let key = i % 75 == 0;

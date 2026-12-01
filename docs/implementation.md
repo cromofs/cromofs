@@ -13,7 +13,11 @@ crates/
   cromo-cli      mkfs, info, dump, synth, ls (index), ingest, export (raw streams), record, health; verify (fsck) later.
                 Multi-call: run as `mkfs.<type>` (a link), it acts as `mkfs`, so `mkfs -t <type>` works
   cromo-health   CMD56 health query (Linux MMC_IOC_CMD) and portable parsing
+  cromod         the recorder daemon (SPEC §11): `proto` (wire format, no I/O), `sock` (Unix socket messages with
+                fd passing), `server` (generic over BlockDev), `client` (a publisher), and the `cromod` binary
 ```
+
+`cromod` threads: an acceptor, one thread per connection, and one writer thread that owns the `Recorder`. A connection thread decodes messages, checks access, reads fd payloads and pushes frames into a bounded `sync_channel`; when it is full the thread blocks and so stops reading its socket, which is the backpressure (R11.9). The writer thread merges each log's tracks by capture time, appends, and commits on a timer. It never blocks on a socket: replies are sent with `MSG_DONTWAIT`, and a publisher that does not read them is disconnected. The server is generic over `BlockDev`, so `crates/cromod/tests/daemon.rs` runs it in-process on a `SimDev` over a real socket, with power cuts taken as device snapshots.
 
 Pool volumes (SPEC §4) live in `cromo::pool`: `ZoneTable` (who owns each zone, read from one header per zone), `choose` (the allocator, a pure function) and `Pool` (what a `Recorder` keeps between allocations). Readers and the writer see a log's geometry only through `recover::LiveMap`: runs of consecutive positions and sequence numbers, one or two for a ring and one per zone in a pool, so the index, directories and refresh are the same code for both.
 
@@ -53,6 +57,7 @@ Traceability: tests name the SPEC rules they check with a `// spec: R7.5, I2` co
 1. **Rule-by-rule tests** (`crates/cromo/tests/spec.rs`): deterministic tests of single rules, several through a device that records every write and flush and replays the trace against the write discipline (I4, I5, R1.4, R6.3, R6.4). **Unit and round-trip tests** of every struct, plus fuzzing of the decoders (`cargo-fuzz`). Decoders must never panic on arbitrary bytes.
 2. **Property tests** (`proptest`): generate random workloads (tracks, frame sizes, ftypes, clock behavior, commit points), crash at random points with random persistence, mount, and check I1–I6. Also check I7 on clean runs.
    **Pool volumes**: the crash suite runs the same workload on pooled zones (I8, I9), `crates/cromo/tests/pool.rs` holds the deterministic cases, and the allocator (`cromo::pool::choose`) has unit and property tests of its own.
+   **Daemon**: `crates/cromod/tests/daemon.rs` covers §11 through the socket (access, isolation of a publisher killed mid-message, backpressure from a slow device, `SYNC` against a power cut, merge order, a read-only card, the wrong card); `scripts/e2e-cromod.sh` runs ffmpeg through `cromo publish` into the `cromod` binary and compares every frame.
 3. **Deterministic, seeded simulation**: long runs over many laps (small `S` and small logs), with crashes after every N writes.
 4. **Real device**: run the cli against an image file, then against the test card (`/dev/rdisk4` on macOS, `/dev/mmcblkN` on Linux).
 5. **Later**: a relay-controlled power-cut rig on Linux to validate the card's sudden-power-off claims.

@@ -39,7 +39,7 @@ Media terms are MoQ's, so tracks and frames map one-to-one onto MoQ ([proposal 0
 | **group** | An independently decodable run of a track's frames: for video, from one `KEY` to the next (a GOP); for audio and metadata, one wall-clock second ([proposal 008](docs/proposals/008-moq-streaming.md)) | group |
 | **frame** | One access unit (video frame, audio frame, metadata sample), stored as one record or a chain of fragments (§3.4) | object (one frame per object) |
 | **alternate** | One of several video tracks of the same scene at different resolutions (§9; [proposal 001](docs/proposals/001-adaptive-playhead.md)) | alternate track (`altGroup` in the catalog) |
-| **publisher** | A process that sends frames to the writer (today `cromo record`; `cromod`, [proposal 004](docs/proposals/004-cromod.md)) | publisher |
+| **publisher** | A process that sends frames to the writer (to `cromod`, §11; the test recorder `cromo record` is its own publisher) | publisher |
 | **subscriber** | A process playing or forwarding frames (`Playhead`, a MoQ origin, the cloud uploader) | subscriber |
 | **log** | A ring of segments with its own retention; holds one or more tracks | (none: storage) |
 | **segment** | One allocation unit of a log, written once front to back | (none: storage) |
@@ -235,9 +235,9 @@ caller ──append(log, track, ftype, pts, dts, wall_ns, bytes)──▶ LogWri
 - **R5.5** The caller decides when to commit; `cromo record` commits every `T` (1 s) and after each `KEY`.
 - **R5.6** A `Recorder` owns all of a volume's `LogWriter`s and is single-threaded: its owner calls `append` and `commit`. It never silently drops a frame: a frame it cannot store (one that would wrap the ring, or in a pool the log's zones, onto its own first fragment) is an error, and data dropped by an abandoned segment (R7.10) is counted.
 
-### Test recorder (`cromo record`) *(to be replaced by `cromod`, [proposal 004](docs/proposals/004-cromod.md))*
+### Test recorder (`cromo record`)
 
-TS ingest is not part of the product interface; publishers write frames to `cromod`. This section describes the current test recorder until `cromod` and its test client replace it (with `e2e-record.sh` and `soak.sh` ported to the client).
+TS ingest is not part of the product interface; publishers write frames to `cromod` (§11). `cromo record` is a test tool that owns the volume itself; `cromo publish` is the same front end sending to a daemon.
 
 A minimal daemon in front of the `Recorder`. Input is an MPEG transport stream on stdin or a FIFO (ffmpeg or an encoder's TS output); `cromo-media::ts` demuxes it (PAT/PMT, PES with 33-bit PTS/DTS unwrapped). Video elementary streams map to logs in input order (default: the first to `main`, the second to `sub`); AAC goes to log 0.
 
@@ -416,6 +416,40 @@ Fast rewind walks RAPs backwards (summary within a segment, the index across seg
 - **R10.5** A write-protect or `WP_VIOLATION` error makes the volume read-only (R7.13) and raises an alert.
 - **R10.6** Metrics: flush latency, write latency per chunk, host WAF, CRC failures in scans or reads, abandoned segments, `ERR` probes, projected end of life.
 
-## 11. Changes proposed to this spec
+## 11. Recorder daemon (`cromod`)
 
-Designed, not built; each moves into this spec when built: [proposal 004](docs/proposals/004-cromod.md) `cromod`, [proposal 006](docs/proposals/006-multi-card.md) multi-card volumes, [proposal 007](docs/proposals/007-cloud-mirror.md) cloud mirror, [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).
+The production write interface. One process owns a volume; any number of publishers (encoder, audio capture, CV) send it frames over a Unix socket. One message is one frame. Reading does not go through the daemon: playback opens the volume read-only beside it (§9, I6).
+
+- **R11.1** **One daemon per volume**, `cromod NAME` (a systemd template unit `cromod@NAME`), with its configuration `/etc/cromo/NAME.toml` and socket `/run/cromo/NAME.sock`. The configuration gives `vol_uuid`, `members` (device paths; one), `commit_ms` (1000) and the tracks: a MoQ track name → its log (by name), its track id there, and its `writers` (user names, group names or numeric uids). Two tracks in one slot, a log the volume does not have, an unknown user or an unknown key are errors at start.
+- **R11.2** **Protocol v1.** Every message is an 8-byte header (`u32 len` of the whole message, `u8 kind`, three zero bytes) and a body, little-endian. The socket is `SOCK_SEQPACKET` where the platform has it for Unix sockets (Linux), one message per packet; elsewhere a stream socket, framed by `len`. The bytes are the same. A connection starts with `HELLO`; another version, or any other first message, gets `ERR version` and the connection is closed, as is a connection that sends a malformed message. The protocol is the interface: publishers in any language implement it without linking CromoFS.
+
+  | Kind | Message | Body | Reply |
+  |---|---|---|---|
+  | 1 | `HELLO` | `u32 version` (1) | `OK`: version, `max_inline` |
+  | 2 | `PUBLISH` | `u8 n`, name (n bytes), TRACK_INFO (as in an `INFO` record, §3.2) | `OK`: handle; or `ERR` |
+  | 3 | `INFO` | `u32 handle`, TRACK_INFO | none |
+  | 4 | `OBJECT` | `u32 handle`, `u8 ftype`, `u8 flags`, `u16` 0, `i64 pts`, `i64 dts`, `i64 wall_ns`, `u32 length`, `u32` 0, then the payload, or with flag `FD` a `u64` offset | none |
+  | 5 | `SYNC` | none | `DURABLE` |
+  | 6 | `PUBLISH_DONE` | `u32 handle` | none |
+  | 0x81 | `OK` | `u8 re` (kind answered), 3 zero bytes, `u32 a`, `u32 b` | |
+  | 0x82 | `ERR` | `u8 re` (0: asynchronous), `u8` 0, `u16 code`, `u32 handle` (or `0xFFFFFFFF`), text | |
+  | 0x83 | `DURABLE` | `u32 n`, then n × (`u32 handle`, `u64 objects`, `i64 pts`) | |
+
+  `ERR` codes: 1 `unknown`, 2 `denied`, 3 `busy`, 4 `malformed`, 5 `read_only`, 6 `version`, 7 `io`, 8 `too_large`, 9 `bad_handle`. `OBJECT` flags: 1 `CLOCK_DISCONT`, 2 `FD`; `ftype` is `KEY`, `SEEK_P` or `OTHER`.
+- **R11.3** **Access.** The socket's mode and group decide who may connect. `PUBLISH` is checked against the track's `writers` with the peer's uid and gid as the kernel reports them (`SO_PEERCRED`; `getpeereid` elsewhere): a track not in the configuration is `unknown`, a peer not among its writers `denied`. Nothing is written for a refused publisher.
+- **R11.4** **Objects.** An `OBJECT` is stored as one frame of its track, exactly: payload, `ftype`, `pts`, `dts`. A payload of at most `max_inline` bytes (64 KiB) travels in the message; a larger one in a file descriptor passed with it (`SCM_RIGHTS`; a memfd on Linux), read at the given offset. Objects of one track are stored in the order sent.
+- **R11.5** **Handles.** A track has one writer at a time: a second `PUBLISH` is `busy` until the first writer sends `PUBLISH_DONE` or its connection closes. A handle belongs to its connection; an `INFO` or `OBJECT` with a handle the connection does not have open is answered with an asynchronous `ERR bad_handle` and not stored.
+- **R11.6** **Time.** `wall_ns` is the capture time and goes through the clock handling of §8; 0 means the daemon stamps the arrival time. An object with `CLOCK_DISCONT` is stored with that flag and adds no recorded duration (R8.5).
+- **R11.7** **`SYNC`** is answered after the next commit, which then makes everything appended durable (`Recorder::sync`, R6.9), with `DURABLE`: for each track the connection has open, the number of its objects that are durable, counted from its `PUBLISH`, and the last one's `pts`. After `DURABLE`, a power cut keeps those frames.
+- **R11.8** **Order within a log.** Tracks sharing a log are merged in capture-time order: a frame is appended once every open track of its log has a frame waiting (so none older can still come), or after it has waited 1.5 s. A log with one open track is not delayed.
+- **R11.9** **No silent drops.** Connections hand frames to the writer through a bounded queue (64 frames). When it is full the daemon stops reading the sockets, so a publisher's `send` blocks; the blocked time is counted. No frame is dropped or reordered.
+- **R11.10** **Isolation.** A publisher that exits closes only its own tracks; the others keep recording without gaps. Its frames up to its last complete message are stored, including one whose file descriptor was in flight. The daemon never blocks on a publisher: replies are sent without waiting, and a publisher that does not read them is disconnected.
+- **R11.11** **Errors** after `PUBLISH` arrive as asynchronous `ERR` messages, one per failed track. A read-only volume (R10.5) fails every open track with `read_only` and refuses new ones.
+- **R11.12** **Card ownership.** At start the daemon checks the device's superblock against `vol_uuid` and refuses any other volume or an unformatted device, having written nothing. It never formats. On Linux it opens a block device with `O_EXCL` and `O_DIRECT`, so a mounted card or a second daemon is refused as busy.
+- **R11.13** **Stop.** On SIGINT or SIGTERM the daemon closes its connections, stores what it has received, commits, removes its socket and exits. On SIGUSR1 (SIGPWR on Linux) it stores everything received, including frames still waiting to be merged, and calls `power_fail` (R6.7).
+
+`cromo publish SOCKET --video NAME … --audio NAME` is a publisher for testing: it demuxes a TS feed like the test recorder (§5) and sends the frames to a daemon. `scripts/e2e-cromod.sh` runs ffmpeg through it into `cromod` and checks every frame bit-exact.
+
+## 12. Changes proposed to this spec
+
+Designed, not built; each moves into this spec when built: [proposal 006](docs/proposals/006-multi-card.md) multi-card volumes, [proposal 007](docs/proposals/007-cloud-mirror.md) cloud mirror, [proposal 008](docs/proposals/008-moq-streaming.md) MoQ streaming, [proposal 009](docs/proposals/009-encryption.md) encryption. Index: [docs/proposals/](docs/proposals/README.md).

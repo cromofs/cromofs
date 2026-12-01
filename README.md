@@ -45,12 +45,16 @@ cromo export vol.img --at end-60 -o last-minute.h264    # also: start, start+S; 
 # Live recording from an MPEG-TS feed (encoder timestamps; two video tiers + AAC)
 ffmpeg -re -i … -c:v libx264 -bf 0 -c:a aac -f mpegts - | cromo record /dev/sdX --stats-file stats.jsonl
 
+# The recorder daemon: owns the card; publishers send frames over its socket (SPEC §11)
+cromod cromo0                                           # /etc/cromo/cromo0.toml, /run/cromo/cromo0.sock
+ffmpeg -re -i … -f mpegts - | cromo publish /run/cromo/cromo0.sock --video hd --video sd --audio audio
+
 # Card wear (Linux, native SD slot, root): Micron CMD56 health report
 cromo health /dev/mmcblk0
 
 ```
 
-Options: `--seg-size` (match the card's allocation unit, default 4M), `--log NAME:WEIGHT` (repeatable; default `sub:41 main:59`), `--discard`.
+Options: `--seg-size` (match the card's allocation unit, default 4M), `--log NAME:WEIGHT` (repeatable; default `sub:39 main:58 audio:3`), `--discard`.
 
 ## License
 

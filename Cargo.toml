@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/cromo-format", "crates/cromo", "crates/cromo-media", "crates/cromo-health", "crates/cromo-cli"]
+members = ["crates/cromo-format", "crates/cromo", "crates/cromo-media", "crates/cromo-health", "crates/cromo-cli", "crates/cromod"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = ""
+repository = "https://github.com/cromofs/cromofs"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -14,6 +14,7 @@ cromo-format = { path = "crates/cromo-format" }
 cromo = { path = "crates/cromo" }
 cromo-media = { path = "crates/cromo-media" }
 cromo-health = { path = "crates/cromo-health" }
+cromod = { path = "crates/cromod" }
 zerocopy = { version = "0.8", features = ["derive"] }
 crc32c = "0.6"
 thiserror = "2"
@@ -22,6 +23,9 @@ proptest = "1"
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+nix = { version = "0.31", features = ["socket", "uio", "user", "fs"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 
 # The crash-injection suite runs ~10x faster optimized; debug assertions stay on.
 [profile.test]
